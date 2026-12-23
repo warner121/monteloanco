@@ -2,7 +2,12 @@
 
 **Goal:** represent each loan by a transition matrix, not a 1D credit score, so that simulating it reproduces long-term repayment and gives dollar profit with uncertainty.
 
-**Now:** portfolio simulation of the loans we trained on. Each matrix is decoded from an embedding of 3 numbers per loan. **Later:** use those embeddings as targets for a separate model using credit-file inputs.
+**Now:** stage 1 of the three stages below, on the 100,000 loans we trained on. Each matrix is decoded from an embedding of 3 numbers per loan.
+
+## Stages
+1. **Reconstruct history.** The data is one snapshot per loan, with no monthly records. Fit a matrix to each loan, overfitting on purpose, so that simulating it shows what the portfolio looked like in every past month. Settled and defaulted loans should reproduce their known outcome. Young loans should stay close to the prior, as their outcome is not known yet. Start with the 100,000 sample, then use every loan.
+2. **Predict from origination data.** Train a model (neural net or XGBoost) from credit-file and other origination data to the matrices or their embeddings. Because young loans count for what is known about them, originations right up to the snapshot can be used, unlike in a traditional scorecard. Validate on a temporal holdout.
+3. **Simulate and project.** Simulate the holdout from predicted matrices up to the snapshot and compare with actuals, then carry on past it to project how the portfolio ends up.
 
 ## Principles
 - Judge the model on simulated vs actual **total payments** and **last payment**, not a good/bad classifier.
@@ -45,9 +50,37 @@ Coverage includes the observation noise the model assumes (`observation_std`, $6
 
 In the full run the 12-month default score ranks unprofitable loans well: AUC 0.93 on loans observed for 60 months and 0.77 on 36. In the fast run it does not (0.38 on 36 months), so don't judge ranking from short runs.
 
-## Next: model work (dedicated sessions)
+## Next: stage 1
+**Fix the simulator first**
+- Cap payments at the outstanding balance, so loans stop paying at term. This is masked today but must be fixed before simulating to maturity.
+- Make `get_last_payment` return the last payment. It returns the largest one now.
+
+**Fit four outcomes, not two:** total paid, last payment amount, `last_pymnt_month` and `loan_status`.
+- Use one joint likelihood, not a weighted sum of losses, so there are no weights to tune.
+- Status and last payment month depend only on the path through the states. A month without a payment always moves a loan one state worse, so after the last payment the path is fixed until charge-off. Their joint probability can therefore be computed exactly from the matrix by a forward pass over months, without sampling, which should also give less noisy gradients. The two dollar amounts stay as they are, compared with simulated paths.
+- Map each `loan_status` to the states it allows. Fully Paid means state 0, or still current at the end of term. "Late (31-120 days)" covers several states. Allow for some mismatch in timing, as reported status and our monthly states will not line up exactly.
+- For historical reporting, sample paths given the known status and last payment month, not from the matrix alone, so settled and defaulted loans always end as they really did.
+- `loan_status` is not in `training.jsonl.gz` yet. Add it in `data.py` without changing the row order.
+
+**Let the matrix depend on loan age:** an offset that fades out over roughly the first 6-12 months, then a constant matrix.
+- Parameterise it: a starting offset and a fade-out time, both learned. Share them across loans at first, as one snapshot per loan cannot identify an age effect for each.
+
+**Hold young loans to a realistic prior**
+- They are not held to it today. For the typical loan observed for 3 months or less, the trained matrix never leaves "current" and gives a 12-month default probability of 0.0%, against 0.6% from the prior. Find out why. One suspect is the shared decoder, which can move every loan at once, including those with little data.
+- The prior itself looks too optimistic: 20% of loans that have paid off or charged off were charged off. Learn it from the whole portfolio instead of fixing it by hand, so that "close to the prior" means close to average performance. Only fully matured vintages give an unbiased rate.
+
+**Checks to add**
+- Default and prepayment rates by age and vintage, simulated vs actual.
+- Loans under 6 months old stay close to the prior (fails today), and get closer to their own outcome as they age.
+
+**Known problems**
 - Total-payment intervals miss mostly on loans that paid less than scheduled without a large final payment (16% of loans): coverage is about 45%, against 72% for loans with a large last payment and 96% for those on schedule.
 - The portfolio profit range is far too narrow: $-338m to $-336m simulated against $-308m actual. Loans are simulated independently, so chance averages out and error shared across loans is not represented.
-- `get_last_payment` returns the largest payment, not the last one.
-- Payments are not capped at the outstanding balance, so loans keep paying past their term. This is masked today but must be fixed before simulating to maturity.
 - Find out how few steps or loans are needed for good ranking, so the fast suite can test it.
+
+## Later: stages 2 and 3
+- Stage 1 embeddings describe what happened, so two identical applications can have very different ones. Predicting their average need not simulate to the right default rate. Predict a spread of embeddings, or train the predictor directly on the payment likelihood, and pass on how uncertain each embedding is.
+- Keep holdout loans out of stage 2 training, and out of the shared decoder. For a true backtest, training outcomes must also be known before the holdout begins.
+- Beat a simple benchmark using only grade, term and interest rate.
+- Start projections from each loan's current status and balance, not from origination.
+- Add a shock shared across loans, by vintage or calendar month, so portfolio ranges are realistic.
