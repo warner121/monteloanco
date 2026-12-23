@@ -1,0 +1,110 @@
+"""
+Exact likelihood of what is observed about each loan: total paid, amount and month of
+the last payment, and status.
+
+A month without a payment always moves a loan one state worse, so after the last
+payment the path is fixed until charge-off. Up to then, on-schedule loans, late loans
+and cures differ only in the state reached, because a loan in state j at month t has
+paid t + 1 - j installments. So given the states just before and just after the last
+payment, (j, s), all four outcomes are known, and summing over the pairs replaces
+sampling the path:
+
+    P(outcomes) = sum over j, s of  P(state j at month m-1)  P(j -> s)
+                                    P(rolls one state worse every month after m)
+                                    P(status | final state)
+                                    Normal(total paid | j, s)  Normal(last payment | j, s)
+
+One approximation: interest on what is owed assumes any missed payments are the most
+recent ones, so extra interest from earlier, cured arrears is left out.
+"""
+import torch
+import torch.distributions as dist
+
+from .portfolio import STATE_STATUS, STATUSES, payment_made
+
+STATUS_MISMATCH = 0.01  # chance that an open or charged-off loan's status differs from its state's
+
+
+def status_log_probs(device='cpu'):
+    """
+    Log P(status | final state), (8, n_statuses). Paid off is never confused with the
+    rest, so settled loans always keep their outcome.
+    """
+    n = len(STATUSES)
+    probs = torch.full((8, n), STATUS_MISMATCH / (n - 2))
+    probs[torch.arange(8), STATE_STATUS] = 1 - STATUS_MISMATCH
+    probs[:, 0] = 0.
+    probs[0] = torch.eye(n)[0]
+    return probs.log().to(device)
+
+
+def last_payment_paths(logits, loan_amnt, installments, int_rate, num_timesteps, last_pymnt_month):
+    """
+    Every way each loan could have made its last payment in `last_pymnt_month`, by the
+    states before (dim 1) and after (dim 2) it. A month of 0 means nothing was ever paid.
+    Returns the log probability, total paid, last payment and final state, (n_loans, 8, 8).
+    """
+    n, device = len(logits), logits.device
+    log_probs = torch.log_softmax(logits, -1)
+    probs = log_probs.exp()
+    never_paid = (last_pymnt_month == 0).view(n, 1, 1)
+    month = last_pymnt_month.clamp(min=1)
+    old = torch.arange(8, device=device).view(1, 8, 1)
+    new = torch.arange(8, device=device).view(1, 1, 8)
+
+    # distribution over states in the month before the last payment
+    state = torch.zeros(n, 1, 8, device=device)
+    state[:, 0, 1] = 1.
+    states = [state]
+    for _ in range(int(month.max()) - 1):
+        states.append(states[-1] @ probs)
+    before = torch.cat(states, 1)[torch.arange(n, device=device), month - 1]
+
+    # what had been paid by then, and what is owed in the month of the last payment
+    n_paid = month.view(n, 1, 1) - old
+    rate = (int_rate.float() / 1200).view(n, 1, 1)
+    installment = installments.float().view(n, 1, 1)
+    growth = torch.expm1(n_paid.clamp(min=0) * torch.log1p(rate))
+    balance = (loan_amnt.float().view(n, 1, 1) * (1 + growth) - installment * growth / rate).clamp(min=0)
+    last, settled = payment_made(old, new, balance * (1 + rate * old), installment)
+    total = n_paid * installment + last
+
+    # after it, one state worse each month until charge-off, unless paid off
+    rolls = torch.stack([log_probs[:, i, i + 1] for i in range(1, 7)], 1).cumsum(1)
+    rolls = torch.cat([torch.zeros(n, 2, device=device), rolls], 1)  # log P(1 -> ... -> state), by state
+    months_after = (num_timesteps - last_pymnt_month).view(n, 1, 1)
+    rolled = (new + months_after).clamp(max=7).expand(n, 8, 8)
+    log_roll = rolls.gather(1, rolled.reshape(n, 64)).view(n, 8, 8) - rolls.view(n, 1, 8)
+    final = torch.where(settled, 0, rolled)
+    log_roll = torch.where(settled, 0., log_roll)
+
+    possible = (old >= 1) & (old <= 6) & (new <= old) & (n_paid >= 0)
+    log_path = before.clamp(min=1e-30).log().unsqueeze(2) + log_probs + log_roll
+
+    # nothing ever paid: a single path, rolling from state 1 at month 0, kept in cell (1, 1)
+    single = (old == 1) & (new == 1)
+    log_path = torch.where(never_paid, log_roll_from_start(rolls, num_timesteps).view(n, 1, 1), log_path)
+    possible = torch.where(never_paid, single, possible)
+    final = torch.where(never_paid, (1 + num_timesteps).clamp(max=7).view(n, 1, 1), final)
+    total, last = total.masked_fill(never_paid, 0.), last.masked_fill(never_paid, 0.)
+
+    return log_path.masked_fill(~possible, float('-inf')), total, last, final
+
+
+def log_roll_from_start(rolls, num_timesteps):
+    return rolls.gather(1, (1 + num_timesteps).clamp(max=7).unsqueeze(1)).squeeze(1)
+
+
+def outcome_log_prob(logits, loan_amnt, installments, int_rate, num_timesteps,
+                     total_pre_chargeoff, last_pymnt_amnt, last_pymnt_month, status, amount_std):
+    """Log probability of each loan's four outcomes given its transition logits: (n_loans,)."""
+    log_path, total, last, final = last_payment_paths(
+        logits, loan_amnt, installments, int_rate, num_timesteps, last_pymnt_month)
+    std = amount_std.view(-1, 1, 1)
+    log_joint = (
+        log_path
+        + status_log_probs(logits.device)[final, status.view(-1, 1, 1)]
+        + dist.Normal(total, std).log_prob(total_pre_chargeoff.float().view(-1, 1, 1))
+        + dist.Normal(last, std).log_prob(last_pymnt_amnt.float().view(-1, 1, 1))
+    )
+    return log_joint.flatten(1).logsumexp(1)

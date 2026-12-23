@@ -1,5 +1,23 @@
 import torch
 
+# What is reported about a loan, and the status each of the 8 states stands for
+STATUSES = ['Paid off', 'Current', 'Late up to 30 days', 'Late over 30 days', 'Charged off']
+STATE_STATUS = torch.tensor([0, 1, 2, 3, 3, 3, 3, 4])
+
+
+def payment_made(old_states, new_states, owed, installments):
+    """
+    Payment implied by moving between two states, and whether it settles the loan.
+
+    Staying put pays one installment, and each state recovered pays one more. Payments
+    never exceed what is owed. A payment that would leave less than half an installment
+    owing (from rounding, or interest on arrears) clears it, so loans finish at term.
+    """
+    payment = torch.where(new_states < 7, (old_states - new_states + 1).clamp(min=0) * installments, 0.)
+    prepaid = new_states == 0
+    settled = prepaid | ((payment > 0) & (owed - payment < 0.5 * installments))
+    return torch.where(settled, owed, payment), settled
+
 
 class Portfolio:
     """
@@ -7,8 +25,7 @@ class Portfolio:
 
     Conditional on a sequence of latent delinquency states {h_{i,t}}, this class
     deterministically computes payment trajectories and summary observables.  It
-    forms the likelihood bridge between the latent Markov chain and observed loan
-    performance data.
+    is used to simulate; likelihood.py applies the same payment rules when training.
 
     Role in the generative model
     ----------------------------
@@ -19,14 +36,12 @@ class Portfolio:
       * hidden_states_history  -- latent delinquency-state sequence
       * payments_history       -- payment received at each period (deterministic
                                   conditional on states and contract terms)
-      * summary observables used in the likelihood:
-          - get_total_pre_chargeoff() -> compared to observed total_pre_chargeoff
-          - get_last_payment()        -> compared to observed last_pymnt_amnt
+      * the four outcomes observed for real loans: get_total_pre_chargeoff(),
+        get_last_payment(), get_last_payment_month() and get_status()
     """
 
     def __init__(self, loan_amnt, installments, int_rate,
-                 num_timesteps=60, total_pre_chargeoff=None,
-                 last_pymnt_amnt=None, device='cuda:0', scaling_factor=1_000_000):
+                 num_timesteps=60, device='cuda:0', scaling_factor=1_000_000):
         self.batch_size = len(loan_amnt)
         self.loan_amnt = loan_amnt / scaling_factor
         self.installments = installments / scaling_factor
@@ -43,11 +58,6 @@ class Portfolio:
                                             dtype=torch.long, device=device)
 
         self.max_timesteps = self.num_timesteps.max().item()
-
-        self.total_pre_chargeoff = (total_pre_chargeoff / scaling_factor
-                                    if torch.is_tensor(total_pre_chargeoff) else None)
-        self.last_pymnt_amnt = (last_pymnt_amnt / scaling_factor
-                                if torch.is_tensor(last_pymnt_amnt) else None)
 
         self.current_balances = self.loan_amnt.clone()
         self.current_interest_owed = torch.zeros(self.batch_size, device=device)
@@ -67,19 +77,6 @@ class Portfolio:
         mask = timestep_range <= self.num_timesteps.unsqueeze(0)
         return target * mask
 
-    def calculate_payment(self, new_hidden_states, old_hidden_states):
-        payment = torch.where(
-            new_hidden_states < 7,
-            (old_hidden_states - new_hidden_states + 1) * self.installments,
-            torch.zeros(self.batch_size, device=self.device)
-        )
-        payment = torch.where(
-            new_hidden_states == 0,
-            self.current_balances + self.current_interest_owed,
-            payment
-        )
-        return payment
-
     def apply_payment(self, payment):
         interest_payment = torch.minimum(payment, self.current_interest_owed)
         principal_payment = torch.clamp(payment - interest_payment, min=0)
@@ -92,10 +89,16 @@ class Portfolio:
     def step(self, new_hidden_states):
         """Advance all loans by one period given sampled latent delinquency states h_t."""
         self.accrue_interest()
-        payment = self.calculate_payment(new_hidden_states, self.current_hidden_states)
+        payment, settled = payment_made(
+            self.current_hidden_states, new_hidden_states,
+            self.current_balances + self.current_interest_owed, self.installments,
+        )
+        new_hidden_states = torch.where(settled, 0, new_hidden_states)
         interest_paid, principal_paid, new_balance = self.apply_payment(payment)
+        # clear settled loans exactly, so rounding cannot leave a residue to be paid later
+        new_balance = torch.where(settled, 0., new_balance)
         self.current_balances = new_balance
-        self.current_interest_owed = self.current_interest_owed - interest_paid
+        self.current_interest_owed = torch.where(settled, 0., self.current_interest_owed - interest_paid)
         self.current_hidden_states = new_hidden_states
         self.balances_history.append(new_balance.clone())
         self.interest_paid_history.append(interest_paid)
@@ -118,5 +121,16 @@ class Portfolio:
 
     def get_last_payment(self):
         """Simulated last payment amount within the observed window (observed summary statistic)."""
-        payments = torch.stack(self.payments_history[1:])
-        return self._apply_timestep_mask(payments).max(0)[0]
+        payments = torch.stack(self.payments_history)  # month 0 is 0, for loans that never paid
+        return payments.gather(0, self.get_last_payment_month().unsqueeze(0)).squeeze(0)
+
+    def get_last_payment_month(self):
+        """Month of the last payment within the observed window T_i, or 0 if nothing was paid."""
+        paid = self._apply_timestep_mask(torch.stack(self.payments_history[1:])) > 0
+        months = torch.arange(1, self.max_timesteps + 1, device=self.device).unsqueeze(1)
+        return (paid * months).max(0)[0]
+
+    def get_status(self):
+        """Status at the end of the observed window T_i, as an index into STATUSES."""
+        states = torch.stack(self.hidden_states_history).long()
+        return STATE_STATUS.to(self.device)[states.gather(0, self.num_timesteps.unsqueeze(0)).squeeze(0)]

@@ -4,8 +4,20 @@ import torch
 
 LOAN_COLUMNS = [
     'id', 'loan_amnt', 'int_rate', 'installment', 'n_report_d', 'total_pre_chargeoff', 'last_pymnt_amnt',
-    'last_pymnt_month',
+    'last_pymnt_month', 'loan_status',
 ]
+
+
+# loan_status in the snapshot, as an index into portfolio.STATUSES
+STATUS_CODES = {
+    'Fully Paid': 0,
+    'Current': 1,
+    'In Grace Period': 2,
+    'Late (16-30 days)': 2,
+    'Late (31-120 days)': 3,
+    'Default': 3,
+    'Charged Off': 4,
+}
 
 
 def prepare_snapshot(df):
@@ -63,9 +75,24 @@ def loan_tensors(loans, device='cpu', n_sims=1):
     )
 
 
+def observed_outcomes(loans):
+    """
+    The four outcomes the model is trained on, on the simulator's terms: a last payment
+    after the observed months counts in the final one, loans that never paid have a last
+    payment month of 0, and status is an index into STATUSES.
+    """
+    status = loans.loan_status.str.removeprefix('Does not meet the credit policy. Status:').map(STATUS_CODES)
+    if status.isna().any():
+        raise ValueError(f'Unknown loan_status: {loans.loan_status[status.isna()].unique()}')
+    never_paid = (loans.total_pre_chargeoff <= 0) & (status != 0)
+    return pd.DataFrame({
+        'total_pre_chargeoff': loans.total_pre_chargeoff,
+        'last_pymnt_amnt': loans.last_pymnt_amnt,
+        'last_pymnt_month': loans[['last_pymnt_month', 'n_report_d']].min(axis=1).mask(never_paid, 0),
+        'status': status.astype(int),
+    })
+
+
 def outcome_tensors(loans, device='cpu'):
-    """The two observed outcomes per loan that the model is trained on."""
-    return {
-        name: torch.tensor(loans[name].values).to(device)
-        for name in ('total_pre_chargeoff', 'last_pymnt_amnt')
-    }
+    """`observed_outcomes` as keyword arguments for the model."""
+    return {name: torch.tensor(values.values).to(device) for name, values in observed_outcomes(loans).items()}

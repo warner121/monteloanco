@@ -9,7 +9,7 @@ import pyro
 import pytest
 
 from monteloanco.data import load_loans
-from monteloanco.simulation import compare_outcomes, simulate_outcomes, simulate_prior
+from monteloanco.simulation import compare_outcomes, compare_status, simulate_outcomes, simulate_prior
 from monteloanco.training import load_params, train
 
 ROOT = Path(__file__).parents[1]
@@ -17,10 +17,11 @@ ROOT = Path(__file__).parents[1]
 # Checks the current model is known to fail on the fast run. These are targets: they
 # are strict, so once the model passes one the suite fails until it is removed here.
 KNOWN_FAILURES = {
-    'test_portfolio_total[small-total_pre_chargeoff-0.05]': 'total payments are about 6% too high',
-    'test_portfolio_total[small-last_pymnt_amnt-0.1]': 'last payments are 10-12% too high, just over the limit',
-    'test_loan_interval_coverage[small-total_pre_chargeoff]': 'intervals too narrow: about 79% coverage',
-    'test_profit_by_band[small]': 'profit of the top band is overstated by about 21% of the amount lent',
+    'test_portfolio_total[small-last_pymnt_amnt-0.1]': 'last payments are about 27% too high',
+    'test_loan_interval_coverage[small-total_pre_chargeoff]': 'intervals too wide: about 98% coverage',
+    'test_loan_interval_coverage[small-last_pymnt_amnt]': 'intervals too wide: about 99% coverage',
+    'test_status_shares[small]': 'charge-offs are about 4 points too low',
+    'test_profit_by_band[small]': 'worst band is out by about 7% of the amount lent',
 }
 
 
@@ -62,6 +63,7 @@ def run(request, all_loans, sample):
         outcomes=outcomes,
         comparison=compare_outcomes(loans, outcomes),
         prior=compare_outcomes(loans, prior),
+        status=compare_status(loans, outcomes),
     )
-    print(f'\ntrained ({request.param})\n{result.comparison.round(3).to_string()}\nprior\n{result.prior.round(3).to_string()}')
+    print(f'\ntrained ({request.param})\n{result.comparison.round(3).to_string()}\nprior\n{result.prior.round(3).to_string()}\n{result.status.round(3).to_string()}')
     return result

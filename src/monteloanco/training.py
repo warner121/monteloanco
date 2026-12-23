@@ -6,7 +6,7 @@ import torch
 from tqdm.auto import tqdm
 
 from .data import loan_tensors, outcome_tensors
-from .model import guide, model
+from .model import PRIOR_WEIGHT, guide, model
 from .transitions import EmbeddingDecoderNet
 
 BATCH_ID = 0  # all loans are trained as one batch, and this prefixes their parameter names
@@ -14,7 +14,8 @@ EMBEDDINGS = f'{BATCH_ID}_alpha_loc'
 DECODER = 'transition_net'
 
 
-def train(loans, num_iterations, lr=0.001, embedding_size=3, device='cpu', seed=None, progress=True):
+def train(loans, num_iterations, lr=0.001, embedding_size=3, device='cpu', seed=None, progress=True,
+          prior_weight=PRIOR_WEIGHT):
     """
     Fit the model to all loans at once with SVI, replacing anything in the pyro
     param store. Returns the loss at each step.
@@ -33,7 +34,8 @@ def train(loans, num_iterations, lr=0.001, embedding_size=3, device='cpu', seed=
     with tqdm(total=num_iterations, desc='Epochs', disable=not progress) as bar:
         for _ in range(num_iterations):
             losses.append(svi.step(
-                batch_id=BATCH_ID, embedding_size=embedding_size, transition_net=transition_net, **batch))
+                batch_id=BATCH_ID, embedding_size=embedding_size, transition_net=transition_net,
+                prior_weight=prior_weight, **batch))
             bar.set_postfix(loss=f'{losses[-1]:.4g}')
             bar.update(1)
     return losses
