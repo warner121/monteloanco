@@ -1,17 +1,17 @@
 """Preparing the Lending Club snapshot and loading the samples derived from it."""
-import numpy as np
 import pandas as pd
 import torch
 
 LOAN_COLUMNS = [
-    'id', 'loan_amnt', 'int_rate', 'installment', 'n_report_d', 'total_pre_chargeoff', 'last_pymnt_amnt'
+    'id', 'loan_amnt', 'int_rate', 'installment', 'n_report_d', 'total_pre_chargeoff', 'last_pymnt_amnt',
+    'last_pymnt_month',
 ]
 
 
 def prepare_snapshot(df):
     """
-    Clean the raw Lending Club snapshot and derive the number of months observed
-    and the total paid before charge-off for each loan.
+    Clean the raw Lending Club snapshot and derive the number of months observed,
+    the month of the last payment and the total paid before charge-off for each loan.
     """
     # drop loans with missing issue date
     df = df[df.issue_d.notna()].reset_index(drop=True)
@@ -25,36 +25,15 @@ def prepare_snapshot(df):
 
     # months observed: the full term, or up to the snapshot, whichever comes sooner
     df['term_numeric'] = pd.to_numeric(df.term.str.replace('months', ''), errors='coerce')
-    df['n_report_d'] = (
-        df['snapshot_d'].dt.to_period('M').astype('int64') - df['issue_d'].dt.to_period('M').astype('int64')
-    )
+    issue_month = df.issue_d.dt.to_period('M').astype('int64')
+    df['n_report_d'] = df.snapshot_d.dt.to_period('M').astype('int64') - issue_month
     df.n_report_d = df[['term_numeric', 'n_report_d']].min(axis=1)
+
+    # months from issue to the last payment, which can fall after the months observed
+    df['last_pymnt_month'] = df.last_pymnt_d.dt.to_period('M').astype('int64') - issue_month
 
     df['total_pre_chargeoff'] = df.total_pymnt - df.recoveries
     return df
-
-
-def basic_pymnt_attr(issue_d, n_report_d, last_pymnt_d, total_pre_chargeoff, last_pymnt_amnt, **kwargs):
-    """
-    Interpolate a monthly payment series from the issue date, total paid, and the
-    date and value of the last payment. These are not observed monthly payments.
-    """
-    # enumerate a sequence of report dates from issue to snapshot date
-    report_d = pd.date_range(start=issue_d, periods=n_report_d+1, freq='MS', inclusive='right')
-    n_pymnt = (report_d < last_pymnt_d).sum()
-
-    # spread the total pymnt made over the vector of months paid
-    with np.errstate(divide='ignore', invalid='ignore'):
-        pymnt = np.float32(total_pre_chargeoff - last_pymnt_amnt) / n_pymnt
-    pymnt = np.full(n_report_d, pymnt)
-    pymnt[report_d >= last_pymnt_d] = 0
-
-    # backload the surplus onto the last payment (will be 0 for charged off) and return
-    pymnt[report_d == last_pymnt_d] = last_pymnt_amnt
-    return pd.Series({
-        'report_d': report_d,
-        'pymnt': pymnt
-    })
 
 
 def load_loans(path='training.jsonl.gz'):

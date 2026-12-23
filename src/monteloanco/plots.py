@@ -1,10 +1,25 @@
 """Charts used by the notebooks."""
 import matplotlib.pyplot as plt
+import numpy as np
 import pandas as pd
 import seaborn as sns
 from scipy.special import logit
 
 from .simulation import simulate
+
+
+def interpolate_payments(loan):
+    """
+    Monthly payments for one loan (a row of the loan table), interpolated from the
+    total paid and the month and amount of the last payment. These are not observed
+    monthly payments, so use them in charts only. A last payment made after the
+    observed months is left out, so the series can add up to less than the total.
+    """
+    months = np.arange(1, int(loan.n_report_d) + 1)
+    earlier = months < loan.last_pymnt_month
+    payments = earlier * (loan.total_pre_chargeoff - loan.last_pymnt_amnt) / max(earlier.sum(), 1)
+    payments[months == loan.last_pymnt_month] = loan.last_pymnt_amnt
+    return payments
 
 
 def plot_transition_matrices(probs, baseline=None):
@@ -19,28 +34,28 @@ def plot_transition_matrices(probs, baseline=None):
     plt.show()
 
 
-def plot_histories(portfolio, names, actual=None):
-    """Line per simulation for each named history, next to the actual payments if given."""
+def plot_histories(portfolio, names, loan=None):
+    """Line per simulation for each named history, next to the actual payments of `loan` if given."""
     histories = portfolio.get_histories()
-    fig, axes = plt.subplots(1, len(names) + (actual is not None), figsize=(15, 3))
+    fig, axes = plt.subplots(1, len(names) + (loan is not None), figsize=(15, 3))
     for ax, name in zip(axes, names):
         sns.lineplot(histories[name].cpu().numpy(), ax=ax, palette='colorblind', legend=False)
         ax.set_title(name.replace('_', ' ').title())
-    if actual is not None:
-        _plot_actual(axes[-1], actual)
+    if loan is not None:
+        _plot_actual(axes[-1], loan)
     plt.tight_layout()
     plt.show()
 
 
-def plot_history_means(portfolio, names, actual):
-    """Mean of all simulations with its 95% confidence band, next to the actual payments."""
+def plot_history_means(portfolio, names, loan):
+    """Mean of all simulations with its 95% confidence band, next to the actual payments of `loan`."""
     histories = portfolio.get_histories()
     fig, axes = plt.subplots(1, len(names) + 1, figsize=(15, 3))
     for ax, name in zip(axes, names):
         long = pd.DataFrame(histories[name].cpu().numpy()).reset_index().melt(id_vars='index')
         sns.lineplot(long, x='index', y='value', errorbar=('ci', 95), ax=ax)
         ax.set_title(name.replace('_', ' ').title())
-    _plot_actual(axes[-1], actual)
+    _plot_actual(axes[-1], loan)
     plt.tight_layout()
     plt.show()
 
@@ -52,7 +67,7 @@ def plot_payments(loans, n_sims=50, device='cpu'):
         histories = simulate(loans.iloc[[i]], n_sims, device).get_histories()
         sns.lineplot(histories['hidden_states'].cpu().numpy(), ax=axs[0], palette='colorblind', legend=False)
         sns.lineplot(histories['payments'].cpu().numpy(), ax=axs[1], palette='colorblind', legend=False)
-        sns.lineplot(loans.iloc[i].pymnt, ax=axs[2], legend=False)
+        sns.lineplot(interpolate_payments(loans.iloc[i]), ax=axs[2], legend=False)
         axs[0].set_title(f'Hidden States {i+1}')
         axs[1].set_title(f'Simulated Payments {i+1}')
         axs[2].set_title(f'Actual Payments {i+1}')
@@ -83,7 +98,7 @@ def plot_simulated_vs_actual(actual, simulated, metrics, n_points=1_000):
     plt.show()
 
 
-def _plot_actual(ax, actual):
-    sns.lineplot(actual, ax=ax)
+def _plot_actual(ax, loan):
+    sns.lineplot(interpolate_payments(loan), ax=ax)
     ax.set_title('Actual Payments')
     ax.set_ylim(0)

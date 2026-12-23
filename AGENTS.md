@@ -6,7 +6,7 @@
 
 ## Principles
 - Judge the model on simulated vs actual **total payments** and **last payment**, not a good/bad classifier.
-- Monthly "actual" traces are interpolated, so use them in charts only, never as test targets.
+- Monthly "actual" traces are interpolated on demand in `plots.py`, not stored, so use them in charts only, never as test targets.
 - Every result must beat the untrained prior, which already gets within about 13% of total payments.
 - Tests are few, high-level, local and on CPU. No CI for now.
 - Notebooks only import, comment and chart. Logic belongs in `src/monteloanco/`.
