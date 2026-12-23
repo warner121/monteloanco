@@ -32,16 +32,22 @@ Checks the fast run is known to fail are listed in `KNOWN_FAILURES` in `tests/co
 | | Untrained prior | Fast suite: 2,000 loans, 300 steps | Full run: 100,000 loans, 50,000 steps | Target |
 |---|---|---|---|---|
 | Total payments, simulated / actual | 1.13 | 1.06 | 0.98 | within 5% |
-| Last payment, simulated / actual | about 1.8 | 1.10 | 1.07 | within 10% |
-| Total payments, 90% interval coverage | 56% | 29% | not measured | 85-95% |
-| Last payment, 90% interval coverage | 86% | 78% | not measured | 85-95% |
+| Last payment, simulated / actual | 1.84 | 1.10 | 1.07 | within 10% |
+| Total payments, error per loan (RMSE) | $5,436 | $4,671 | $2,530 | 5% below prior |
+| Last payment, error per loan (RMSE) | $6,743 | $1,845 | $2,025 | 5% below prior |
+| Total payments, 90% interval coverage | 87% | 79% | 81% | 85-95% |
+| Last payment, 90% interval coverage | 96% | 94% | 89% | 85-95% |
+| Profit, worst of 5 bands, share of amount lent | - | 22% | 5.1% | within 5% |
 
-The first two columns are from the fast suite's sample. The full run is from the outputs committed in March 2026 (`130396f`), using one simulation per loan. In that run the 12-month default score separates profitable from unprofitable loans well; in the fast run it does not (AUC 0.38 on 36-month loans), so don't judge ranking from short runs.
+Errors are not comparable between the fast and full columns, which use different loans. The prior column is for all loans. The full run uses the weights saved on 6 March 2026 (`130396f`), and passes 5 of the 7 slow checks.
+
+Coverage includes the observation noise the model assumes (`observation_std`, $600 for a 36-month loan). Without it, loans that pay exactly on schedule count as misses over a few dollars.
+
+In the full run the 12-month default score ranks unprofitable loans well: AUC 0.93 on loans observed for 60 months and 0.77 on 36. In the fast run it does not (0.38 on 36 months), so don't judge ranking from short runs.
 
 ## Next: model work (dedicated sessions)
-- Run the slow suite on the 50,000-step weights to measure coverage and profit by band.
-- Intervals look far too narrow: in short runs, training makes coverage worse, not better.
-- In short runs, profit of the band with the highest simulated return is overstated by about 21% of the amount lent.
+- Total-payment intervals miss mostly on loans that paid less than scheduled without a large final payment (16% of loans): coverage is about 45%, against 72% for loans with a large last payment and 96% for those on schedule.
+- The portfolio profit range is far too narrow: $-338m to $-336m simulated against $-308m actual. Loans are simulated independently, so chance averages out and error shared across loans is not represented.
 - `get_last_payment` returns the largest payment, not the last one.
 - Payments are not capped at the outstanding balance, so loans keep paying past their term. This is masked today but must be fixed before simulating to maturity.
 - Find out how few steps or loans are needed for good ranking, so the fast suite can test it.

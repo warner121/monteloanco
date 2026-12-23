@@ -19,8 +19,7 @@ ROOT = Path(__file__).parents[1]
 KNOWN_FAILURES = {
     'test_portfolio_total[small-total_pre_chargeoff-0.05]': 'total payments are about 6% too high',
     'test_portfolio_total[small-last_pymnt_amnt-0.1]': 'last payments are 10-12% too high, just over the limit',
-    'test_loan_interval_coverage[small-total_pre_chargeoff]': 'intervals too narrow: about 29% coverage',
-    'test_loan_interval_coverage[small-last_pymnt_amnt]': 'intervals too narrow: about 78% coverage',
+    'test_loan_interval_coverage[small-total_pre_chargeoff]': 'intervals too narrow: about 79% coverage',
     'test_profit_by_band[small]': 'profit of the top band is overstated by about 21% of the amount lent',
 }
 

@@ -58,6 +58,11 @@ from .transitions import construct_transition_logits
 #     with history length.
 
 
+def observation_std(num_timesteps, scaling_factor=1):
+    """Noise assumed around both observed statistics, in dollars / scaling_factor."""
+    return (100. / scaling_factor) * torch.sqrt(num_timesteps.float())
+
+
 def model(
     batch_id,
     batch_idx,
@@ -214,7 +219,7 @@ def model(
         if torch.is_tensor(total_pre_chargeoff):
             # Observation: total payments received within the observed window.
             simulated_total = simulator.get_total_pre_chargeoff()
-            obs_std = (100. / scaling_factor) * torch.sqrt(simulator.num_timesteps.float())
+            obs_std = observation_std(simulator.num_timesteps, scaling_factor)
             pyro.sample(
                 f"obs_total_{batch_id}",
                 dist.Normal(simulated_total, obs_std),
@@ -224,7 +229,7 @@ def model(
         if torch.is_tensor(last_pymnt_amnt):
             # Observation: last payment amount within the observed window.
             simulated_last = simulator.get_last_payment()
-            obs_std = (100. / scaling_factor) * torch.sqrt(simulator.num_timesteps.float())
+            obs_std = observation_std(simulator.num_timesteps, scaling_factor)
             pyro.sample(
                 f"obs_last_{batch_id}",
                 dist.Normal(simulated_last, obs_std),
