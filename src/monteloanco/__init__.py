@@ -6,6 +6,7 @@ from .transitions import (
     ExternalTransition,
     LearnedTransition,
     Template,
+    TrainedTransition,
     TransitionMatrixProvider,
 )
 
@@ -15,6 +16,7 @@ __all__ = [
     "LearnedTransition",
     "Portfolio",
     "Template",
+    "TrainedTransition",
     "TransitionMatrixProvider",
     "guide",
     "model",

@@ -7,12 +7,12 @@ from sklearn.metrics import r2_score, root_mean_squared_error
 from .data import loan_tensors
 from .model import model
 from .training import PARAM_NAME
-from .transitions import LearnedTransition, Template
+from .transitions import TrainedTransition
 
 
 def trained_provider():
-    """Transition matrices from the parameters currently in the pyro param store."""
-    return LearnedTransition(name=PARAM_NAME, init_logits=Template.DEMO_LOGITS, trainable=False)
+    """Each loan's transition matrix, from the parameters currently in the pyro param store."""
+    return TrainedTransition(PARAM_NAME)
 
 
 @torch.no_grad()

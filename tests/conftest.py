@@ -17,15 +17,11 @@ ROOT = Path(__file__).parents[1]
 
 # Checks the current model is known to fail on the fast run. These are targets: they
 # are strict, so once the model passes one the suite fails until it is removed here.
-PRIOR_OFFSETS = 'simulations draw loan offsets from the prior instead of the trained values'
 KNOWN_FAILURES = {
-    'test_portfolio_total[small-total_pre_chargeoff-0.05]': PRIOR_OFFSETS,
-    'test_portfolio_total[small-last_pymnt_amnt-0.1]': PRIOR_OFFSETS,
-    'test_loan_error_beats_prior[small-total_pre_chargeoff]': PRIOR_OFFSETS,
-    'test_loan_error_beats_prior[small-last_pymnt_amnt]': PRIOR_OFFSETS,
-    'test_loan_interval_coverage[small-total_pre_chargeoff]': PRIOR_OFFSETS,
-    'test_loan_interval_coverage[small-last_pymnt_amnt]': PRIOR_OFFSETS,
-    'test_profit_by_band[small]': PRIOR_OFFSETS,
+    'test_portfolio_total[small-total_pre_chargeoff-0.05]': 'total payments are about 6% too high',
+    'test_loan_interval_coverage[small-total_pre_chargeoff]': 'intervals too narrow: about 21% coverage',
+    'test_loan_interval_coverage[small-last_pymnt_amnt]': 'intervals too narrow: about 72% coverage',
+    'test_profit_by_band[small]': 'profit of the top band is overstated by about 23% of the amount lent',
 }
 
 
@@ -68,5 +64,5 @@ def run(request, all_loans, sample):
         comparison=compare_outcomes(loans, outcomes),
         prior=compare_outcomes(loans, prior),
     )
-    print(f'\ntrained ({request.param})\n{result.comparison.round(3)}\nprior\n{result.prior.round(3)}')
+    print(f'\ntrained ({request.param})\n{result.comparison.round(3).to_string()}\nprior\n{result.prior.round(3).to_string()}')
     return result

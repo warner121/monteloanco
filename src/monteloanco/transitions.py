@@ -187,3 +187,22 @@ class LearnedTransition(TransitionMatrixProvider):
         
         # Apply mask only at the end
         return Template.apply_mask(tmat)
+
+
+class TrainedTransition(TransitionMatrixProvider):
+    """
+    Transition matrices for loans the model was trained on. Offsets are drawn from
+    each loan's trained posterior, selected by `batch_idx`, whereas LearnedTransition
+    in the model draws them from the prior.
+    """
+
+    def __init__(self, name):
+        self.name = name
+
+    def get_logits(self, batch_id, batch_idx, batch_size, device, num_timesteps=None, is_guide=False):
+        params = pyro.get_param_store()
+        global_logits = params[f"{self.name}_global_logits"].detach().to(device)
+        loc = params[f"{self.name}_offset_loc_q"].detach()[batch_idx].to(device)
+        scale = params[f"{self.name}_offset_scale_q"].detach()[batch_idx].to(device)
+        logits = global_logits + torch.normal(loc, scale)
+        return Template.apply_mask(logits.view(-1, 8, 8))
