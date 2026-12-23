@@ -45,11 +45,11 @@ def plot_history_means(portfolio, names, actual):
     plt.show()
 
 
-def plot_payments(loans, provider=None, n_sims=50, device='cpu'):
+def plot_payments(loans, n_sims=50, device='cpu'):
     """Simulated states and payments for each loan, next to the interpolated actual payments."""
     fig, axes = plt.subplots(len(loans), 3, figsize=(15, 2 * len(loans)), squeeze=False)
     for i, axs in enumerate(axes):
-        histories = simulate(loans.iloc[[i]], provider, n_sims, device).get_histories()
+        histories = simulate(loans.iloc[[i]], n_sims, device).get_histories()
         sns.lineplot(histories['hidden_states'].cpu().numpy(), ax=axs[0], palette='colorblind', legend=False)
         sns.lineplot(histories['payments'].cpu().numpy(), ax=axs[1], palette='colorblind', legend=False)
         sns.lineplot(loans.iloc[i].pymnt, ax=axs[2], legend=False)

@@ -4,8 +4,8 @@ import pandas as pd
 import pytest
 import torch
 
-from monteloanco import DemoTransition
-from monteloanco.simulation import simulate, simulated_profit
+from monteloanco import Template
+from monteloanco.simulation import simulate_matrix, simulated_profit
 
 OUTCOMES = ['total_pre_chargeoff', 'last_pymnt_amnt']
 
@@ -46,7 +46,7 @@ def test_cashflows_are_consistent(sample):
     longest loan, and shorter loans carry on past their term in months that are not used.
     """
     torch.manual_seed(0)
-    portfolio = simulate(sample, DemoTransition(), n_sims=5)
+    portfolio = simulate_matrix(sample, Template.DEMO_PROBS, n_sims=5)
     histories = portfolio.get_histories()
     states, payments = histories['hidden_states'], histories['payments']
     balances = torch.stack(portfolio.balances_history) * portfolio.scaling_factor

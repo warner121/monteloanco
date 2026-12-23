@@ -5,30 +5,48 @@ import torch
 from sklearn.metrics import r2_score, root_mean_squared_error
 
 from .data import loan_tensors
-from .model import model
-from .training import PARAM_NAME
-from .transitions import TrainedTransition
-
-
-def trained_provider():
-    """Each loan's transition matrix, from the parameters currently in the pyro param store."""
-    return TrainedTransition(PARAM_NAME)
+from .model import guide, model
+from .portfolio import Portfolio
+from .training import BATCH_ID, loan_embeddings, trained_decoder
 
 
 @torch.no_grad()
-def simulate(loans, provider=None, n_sims=1, device='cpu'):
+def simulate(loans, n_sims=1, device='cpu'):
     """
-    Simulate each loan `n_sims` times over the months it was observed. Returns
-    the Portfolio, whose columns are the full set of loans repeated `n_sims` times.
+    Simulate each loan `n_sims` times over the months it was observed, from its
+    trained parameters, which are found by row number (`loans.index`). Returns the
+    Portfolio, whose columns are the full set of loans repeated `n_sims` times.
     """
-    return model(
-        batch_id=0,
-        tmat_provider=provider or trained_provider(),
+    return guide(
+        batch_id=BATCH_ID,
+        embedding_size=loan_embeddings().shape[1],
+        transition_net=trained_decoder(),
         **loan_tensors(loans, device, n_sims),
     )
 
 
-def simulate_outcomes(loans, provider=None, n_sims=100, device='cpu', max_rows=100_000):
+@torch.no_grad()
+def simulate_prior(loans, n_sims=1, device='cpu'):
+    """
+    As `simulate`, but from the model before it has seen any outcomes. The global
+    prior scale is drawn once per call, so is shared by all loans and simulations.
+    """
+    return model(batch_id=BATCH_ID, transition_net=torch.nn.Identity(), **loan_tensors(loans, device, n_sims))
+
+
+@torch.no_grad()
+def simulate_matrix(loans, probs, n_sims=1, device='cpu'):
+    """As `simulate`, but with one given (8, 8) transition matrix for every loan."""
+    tensors = loan_tensors(loans, device, n_sims)
+    del tensors['batch_idx']
+    portfolio = Portfolio(**tensors)
+    for _ in range(portfolio.max_timesteps):
+        states = torch.distributions.Categorical(probs.to(device)[portfolio.current_hidden_states]).sample()
+        portfolio.step(states)
+    return portfolio
+
+
+def simulate_outcomes(loans, simulator=simulate, n_sims=100, device='cpu', max_rows=100_000):
     """
     Simulate the two observed statistics in dollars, working in chunks to limit
     memory. Returns arrays of shape (n_sims, n_loans).
@@ -37,7 +55,7 @@ def simulate_outcomes(loans, provider=None, n_sims=100, device='cpu', max_rows=1
     chunk = max(1, max_rows // len(loans))
     for start in range(0, n_sims, chunk):
         n = min(chunk, n_sims - start)
-        portfolio = simulate(loans, provider, n, device)
+        portfolio = simulator(loans, n_sims=n, device=device)
         for name, values in (
             ('total_pre_chargeoff', portfolio.get_total_pre_chargeoff()),
             ('last_pymnt_amnt', portfolio.get_last_payment()),

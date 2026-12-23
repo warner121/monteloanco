@@ -1,23 +1,13 @@
 """Probabilistic simulation of consumer loan portfolios. See AGENTS.md."""
 from .model import guide, model
 from .portfolio import Portfolio
-from .transitions import (
-    DemoTransition,
-    ExternalTransition,
-    LearnedTransition,
-    Template,
-    TrainedTransition,
-    TransitionMatrixProvider,
-)
+from .transitions import EmbeddingDecoderNet, Template, construct_transition_logits
 
 __all__ = [
-    "DemoTransition",
-    "ExternalTransition",
-    "LearnedTransition",
+    "EmbeddingDecoderNet",
     "Portfolio",
     "Template",
-    "TrainedTransition",
-    "TransitionMatrixProvider",
+    "construct_transition_logits",
     "guide",
     "model",
 ]
