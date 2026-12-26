@@ -242,6 +242,7 @@ def test_likelihood_recognises_lump_sums(sample):
         nets['lump_sums'].logit_rate.fill_(-4.)
         nets['calendar'].mean.zero_()
         nets['calendar'].log_spread.fill_(-10.)
+        nets['vintages'].log_spread.fill_(-10.)
         portfolio = model(loans, x, **nets)
         noise = observation_std(loans['num_timesteps'])
         dollars = portfolio.scaling_factor

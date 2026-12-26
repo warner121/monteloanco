@@ -6,8 +6,8 @@ import torch
 from tqdm.auto import tqdm
 
 from .data import DEFAULT_FEATURES, N_QUARTERS, loan_tensors, origination_tensor, outcome_tensors
-from .model import OutcomeEncoderNet, ScorecardNet, guide, model
-from .transitions import AgeEffectNet, CalendarNet, EmbeddingDecoderNet, LumpSumNet
+from .model import OutcomeEncoderNet, ScorecardNet, guide, model, quarters_issued
+from .transitions import AgeEffectNet, CalendarNet, EmbeddingDecoderNet, LumpSumNet, VintageNet
 
 # Names of the FEATURES the parameters in the pyro param store were trained on
 _trained = {'features': None}
@@ -22,13 +22,14 @@ FINAL_LR = 0.005
 MAX_EVIDENCE = 100_000
 
 
-def build_networks(n_features, embedding_size, device='cpu'):
+def build_networks(n_features, embedding_size, device='cpu', n_vintages=N_QUARTERS):
     return {
         'decoder': EmbeddingDecoderNet(embedding_size).to(device),
         'scorecard': ScorecardNet(n_features, embedding_size).to(device),
         'age_effect': AgeEffectNet(embedding_size).to(device),
         'lump_sums': LumpSumNet().to(device),
         'calendar': CalendarNet(N_QUARTERS).to(device),
+        'vintages': VintageNet(n_vintages).to(device),
         'encoder': OutcomeEncoderNet(n_features, embedding_size).to(device),
     }
 
@@ -48,10 +49,10 @@ def train(loans, num_iterations, features=DEFAULT_FEATURES, lr=0.03, batch_size=
     pyro.clear_param_store()
     _trained['features'] = tuple(features)
 
-    networks = build_networks(len(features), embedding_size, device)
+    inputs, outcomes = loan_tensors(loans, device), outcome_tensors(loans, device)
+    networks = build_networks(len(features), embedding_size, device, n_vintages=quarters_issued(inputs))
     optim = pyro.optim.ClippedAdam({'lr': lr, 'lrd': FINAL_LR ** (1 / num_iterations)})
     svi = pyro.infer.SVI(model=model, guide=guide, optim=optim, loss=pyro.infer.Trace_ELBO())
-    inputs, outcomes = loan_tensors(loans, device), outcome_tensors(loans, device)
     x = origination_tensor(loans, features, device)
     n = len(loans)
     n_total = min(n, MAX_EVIDENCE)
@@ -76,11 +77,11 @@ def trained_features():
 
 
 def trained_networks():
-    """The trained decoder, scorecard, age effect, lump sums, calendar and encoder, as arguments for the model and guide."""
+    """The trained decoder, scorecard, age effect, lump sums, calendar, vintages and encoder, as arguments for the model and guide."""
     features, params = trained_features(), pyro.get_param_store()
     weight = params['decoder$$$linear.weight']
     with torch.random.fork_rng(devices=[]):  # initial weights are overwritten, so don't use up random numbers
-        networks = build_networks(len(features), weight.shape[1], weight.device)
+        networks = build_networks(len(features), weight.shape[1], weight.device, len(params['vintages$$$mean']))
     for name, net in networks.items():
         prefix = f'{name}$$$'
         net.load_state_dict({k.removeprefix(prefix): params[k].detach() for k in params if k.startswith(prefix)})
