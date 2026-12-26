@@ -1,6 +1,6 @@
 """
-Shared runs for the integration tests. The fast run trains once on a small fixed
-sample; the slow run (`pytest -m slow`) uses param_store.pt. Both train on loans issued
+Shared runs for the integration tests. The fast run trains once on a fixed sample
+of 20,000 loans; the slow run (`pytest -m slow`) uses param_store.pt. Both train on loans issued
 before 2018 and are checked on loans issued since, at whatever age they had reached.
 """
 from pathlib import Path
@@ -20,9 +20,7 @@ ROOT = Path(__file__).parents[1]
 # Checks the current model is known to fail on the fast run. These are targets: they
 # are strict, so once the model passes one the suite fails until it is removed here.
 KNOWN_FAILURES = {
-    'test_rates_by_age[small-Paid off]': 'payoffs in months 1-3 are about 28% too low when trained on only 2,000 loans',
     'test_loan_error_beats_prior[small-last_pymnt_month]': 'only 3% better on young loans',
-    'test_rates_by_age[small-Charged off]': 'charge-offs in the first months are about half the actual rate',
 }
 
 
@@ -51,8 +49,8 @@ def trained(request, all_loans):
     """Train or load the model, and choose holdout loans to check it on."""
     past, holdout = split_by_issue_date(all_loans)
     if request.param == 'small':
-        train(past.sample(2_000, random_state=0), num_iterations=300, seed=0, progress=False)
-        loans, n_sims = holdout.sample(2_000, random_state=1), 100
+        train(past.sample(20_000, random_state=0), num_iterations=300, batch_size=2_000, seed=0, progress=False)
+        loans, n_sims = holdout.sample(5_000, random_state=1), 40
     else:
         load_params(ROOT / 'param_store.pt')
         loans, n_sims = holdout, 20

@@ -3,6 +3,7 @@ import pyro.distributions as dist
 import torch
 import torch.nn as nn
 
+from .data import SNAPSHOT_MONTH
 from .likelihood import outcome_log_prob
 from .portfolio import MIN_LUMP_SHARE, STATUSES, Portfolio
 from .transitions import construct_transition_logits
@@ -39,7 +40,8 @@ from .transitions import construct_transition_logits
 #
 #   month_i  ~  Geometric(rate),   share of balance_i  ~  Beta, scaled to 2%-100%
 #
-#     Normal installments then carry on, so the loan finishes early.
+#     Normal installments then carry on, but the loan is more likely to pay off in any
+#     month after, so many payoffs come in two steps.
 #
 # Level 5 -- observations, four per loan:
 #
@@ -130,10 +132,11 @@ def lump_sum_share(lump_sums):
     return dist.Beta(*lump_sums.log_shape.exp())
 
 
-def monthly_offsets(age_effect, calendar, loans, n_months):
+def monthly_offsets(age_effect, calendar, last_month, loans, n_months):
     """
     Offsets to row 1 of each loan's matrix in months 0 to `n_months`, (n_loans, n_months + 1, 8),
-    from its age and the calendar quarter. `calendar` is (n_paths, n_quarters, 2), where
+    from its age and the calendar quarter, plus `last_month` in the month of the snapshot.
+    `calendar` is (n_paths, n_quarters, 2), where
     the loans are the same set repeated once for each path.
     """
     offsets = age_effect(loans['term'], n_months)
@@ -141,7 +144,8 @@ def monthly_offsets(age_effect, calendar, loans, n_months):
     path = torch.arange(n, device=device) // (n // len(calendar))
     month = loans['issue_month'].unsqueeze(1) + torch.arange(n_months + 1, device=device)
     shared = torch.zeros_like(offsets)
-    shared[:, :, age_effect.COLUMNS] = calendar[path.unsqueeze(1), (month // 3).clamp(max=calendar.shape[1] - 1)]
+    shared[:, :, age_effect.COLUMNS] = calendar[path.unsqueeze(1), (month // 3).clamp(max=calendar.shape[1] - 1)] \
+        + (month == SNAPSHOT_MONTH).unsqueeze(2) * last_month
     return offsets + shared
 
 
@@ -162,7 +166,8 @@ def model(loans, x, outcomes=None, *, decoder, scorecard, age_effect, lump_sums,
     bad times.
 
     `start` simulates loans on from part-way through: a dict of tensors with each loan's
-    `months` since issue, `states`, and `balances` in dollars.
+    `months` since issue, `states`, `balances` in dollars, and optionally whether it has
+    already `paid_lump`, a lump sum.
 
     `n_total` is the number of loans the batch was drawn from, to scale the loss.
     """
@@ -178,7 +183,7 @@ def model(loans, x, outcomes=None, *, decoder, scorecard, age_effect, lump_sums,
             torch.zeros(2, len(calendar.mean), device=device), calendar.covariance()).to_event(1)).T.unsqueeze(0)
     else:
         path = calendar.sample_paths(n_sims, quarters_needed(loans, start))
-    age_offsets = monthly_offsets(age_effect, path, loans, int((months + num_timesteps).max()))
+    age_offsets = monthly_offsets(age_effect, path, calendar.last_month, loans, int((months + num_timesteps).max()))
     if scorecard.net:
         pyro.module('scorecard', scorecard)
 
@@ -200,6 +205,8 @@ def model(loans, x, outcomes=None, *, decoder, scorecard, age_effect, lump_sums,
             states = portfolio.current_hidden_states
             next_logits = logits[loan, states] + (states == 1).unsqueeze(1) * age_offsets[
                 loan, (months + t).clamp(max=age_offsets.shape[1] - 1)]
+            has_paid_lump = (portfolio.clear_below < 0.5) & (states == 1)
+            next_logits[:, 0] = next_logits[:, 0] + has_paid_lump * lump_sums.payoff_boost
             portfolio.step(pyro.sample(f'h_{t}', dist.Categorical(logits=next_logits)))
     return portfolio
 

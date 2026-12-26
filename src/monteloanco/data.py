@@ -29,6 +29,7 @@ HOLDOUT_START = '2018-01-01'
 
 FIRST_YEAR = 2007  # issue months and calendar quarters are counted from January of this year
 N_QUARTERS = 49    # quarters to the snapshot, 2007 Q1 to 2019 Q1
+SNAPSHOT_MONTH = 3 * N_QUARTERS - 1  # March 2019
 
 
 # loan_status in the snapshot, as an index into portfolio.STATUSES

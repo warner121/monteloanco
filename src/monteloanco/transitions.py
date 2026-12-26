@@ -82,13 +82,15 @@ class AgeEffectNet(nn.Module):
 
     Each chance has a starting offset that fades out, and a slope over the share of the
     term elapsed. Payoffs keep rising until the end of the term, while arrears build up
-    over the first months and then level off.
+    over the first months and then level off. The first month has its own offset, as more
+    loans pay off then than in the months after.
     """
 
     COLUMNS = [0, 2]  # from state 1 (up to date) to paid off, and to one month late
 
     def __init__(self):
         super().__init__()
+        self.first_month = nn.Parameter(torch.zeros(2))
         self.start = nn.Parameter(torch.zeros(2))
         self.log_fade_months = nn.Parameter(torch.full((2,), 6.).log())
         self.slope = nn.Parameter(torch.zeros(2))
@@ -98,7 +100,7 @@ class AgeEffectNet(nn.Module):
         month = torch.arange(n_months + 1, device=term.device).float()
         faded = self.start * torch.exp(-(month - 1).clamp(min=0).unsqueeze(1) / self.log_fade_months.exp())
         elapsed = (month / term.float().unsqueeze(1)).clamp(max=1)
-        effect = faded + self.slope * elapsed.unsqueeze(2)
+        effect = faded + self.slope * elapsed.unsqueeze(2) + (month == 1).unsqueeze(1) * self.first_month
         offsets = torch.zeros(len(term), n_months + 1, 8, device=term.device)
         offsets[:, :, self.COLUMNS] = effect
         return offsets
@@ -108,12 +110,14 @@ class LumpSumNet(nn.Module):
     """
     Lump sums paid ahead of schedule: the monthly chance of one, and the distribution of the
     share of the balance it repays. Shared by all loans, and each loan pays at most one.
+    Many who pay one settle the rest soon after, so it raises the chance of paying off.
     """
 
     def __init__(self):
         super().__init__()
         self.logit_rate = nn.Parameter(torch.tensor(-5.))
         self.log_shape = nn.Parameter(torch.zeros(2))
+        self.payoff_boost = nn.Parameter(torch.tensor(1.))
 
     def share(self):
         """Distribution of the share repaid, before scaling to run from MIN_LUMP_SHARE to 1."""
@@ -127,6 +131,10 @@ class CalendarNet(nn.Module):
 
     Quarters up to the snapshot are learned from every loan paying at the time, as a mean
     and spread. Later quarters are drawn from the process.
+
+    The snapshot was taken before its last month was fully recorded, so that month shows about
+    half the usual payoffs. `last_month` allows for this, so it isn't mistaken for a change in
+    conditions and carried into forecasts.
     """
 
     def __init__(self, n_quarters: int):
@@ -134,6 +142,7 @@ class CalendarNet(nn.Module):
         self.log_sd = nn.Parameter(torch.full((2,), 0.2).log())
         self.logit_persistence = nn.Parameter(torch.full((2,), 2.))
         self.mean = nn.Parameter(torch.zeros(n_quarters, 2))
+        self.last_month = nn.Parameter(torch.zeros(2))
         self.log_spread = nn.Parameter(torch.full((n_quarters, 2), 0.1).log())
 
     def covariance(self):

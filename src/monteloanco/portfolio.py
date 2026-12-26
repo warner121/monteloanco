@@ -79,6 +79,8 @@ class Portfolio:
         self.current_hidden_states = torch.ones(self.batch_size, dtype=torch.long, device=device)
         if start is not None:
             self.current_hidden_states = start['states'].clone()
+            if 'paid_lump' in start:
+                self.clear_below = torch.where(start['paid_lump'], 0.01, self.clear_below)
             # late loans owe interest for each payment missed
             missed = (start['states'] - 1).clamp(min=0) * (start['states'] < 7)
             self.current_interest_owed = self.current_balances * int_rate / 1200 * missed
@@ -114,7 +116,7 @@ class Portfolio:
         )
         if self.lump_sums is not None:
             month, share = self.lump_sums
-            pays = (month == len(self.payments_history)) & ~settled \
+            pays = (month == len(self.payments_history)) & ~settled & (self.clear_below == 0.5) \
                 & (self.current_hidden_states == 1) & (new_hidden_states == 1)
             owed = self.current_balances + self.current_interest_owed - payment
             payment = payment + pays * share * owed

@@ -18,7 +18,7 @@ guide:  q(z | origination data, outcomes)   # one network shared by all loans
 
 The age effect changes an up-to-date loan's chances of paying off and of falling into arrears. Each has a starting offset that fades out, plus a slope over the share of the term elapsed. Both parts are needed: among loans issued before 2016, arrears build up over the first months then level off, but payoffs keep rising to the end of the term (0.7% to 5% a month on 36-month loans).
 
-**Lump sums:** each loan has a small monthly chance (about 0.3%) of repaying a random share of its balance ahead of schedule, once. Normal installments then carry on, so it finishes early. About 5% of open loans and 16% of early payoffs had done this.
+**Lump sums:** each loan has a small monthly chance (about 0.3%) of repaying a random share of its balance ahead of schedule, once. Normal installments then carry on, but it is about 10 times as likely to pay off in any later month, so many payoffs come in two steps. About 5% of open loans and 16% of early payoffs had done this.
 
 **Good and bad times:** offsets by quarter to the same two chances as the age effect, following an AR(1) process. Quarters to the snapshot are learned, and later ones are drawn at random. Every loan in a simulation shares one draw, which is what gives portfolio totals a realistic range.
 
@@ -43,7 +43,7 @@ Each should beat the last on the temporal holdout.
 
 `train(features=...)` chooses the inputs, for example to leave sub-grade out of a scorecard that approves or prices loans itself.
 
-**Next:** see Known problems. Payoffs of young loans matter most, as they drive last payments.
+**Next:** see Known problems.
 
 ## Principles
 - Judge the model on simulated vs actual **total payments** and **last payment**, not a good/bad classifier.
@@ -64,47 +64,47 @@ Each should beat the last on the temporal holdout.
 
 ## Commands
 - `uv run jupyter lab`
-- `uv run pytest`: trains on 2,000 loans issued before 2018 and checks 2,000 issued since, about 45 seconds.
+- `uv run pytest`: trains on 20,000 loans issued before 2018 and checks 5,000 issued since, about 40 seconds.
 - Training on every loan issued before 2018 takes 600 steps, about 2 minutes on CPU. No GPU is needed: steps use random batches of 5,000 loans, so more loans hardly change this.
 - `uv run pytest -m slow -s`: checks `param_store.pt` on every holdout loan, about 15 seconds. Never train those weights on loans issued since `HOLDOUT_START`. Failures are reported as they are, since they depend on those weights.
 
 Checks the fast run is known to fail are listed in `KNOWN_FAILURES` in `tests/conftest.py`. They are strict: when a change makes one pass, remove it from the list. Don't loosen tolerances to make a check pass.
 
-## How the snapshot reports status
-Two rules matter for young loans. Getting them wrong hardly shows on mature ones.
+## How the snapshot reports loans
+Three rules matter for young loans. Getting them wrong hardly shows on mature ones.
 - Loans are charged off after 5 months without a payment, so state 6 counts as charged off.
 - About 6% of Current loans last paid the month before the snapshot. That payment is still to post, not missed, so `prepare_snapshot` ends what is known about them a month earlier.
+- The snapshot month, March 2019, is only partly recorded and shows about 40-50% of the usual payoffs. `CalendarNet.last_month` learns this, and it is not carried into forecasts.
 
 ## Baseline (26 December 2026, 21,864 loans issued in 2018, 3 to 14 months old)
 | | Untrained matrix | `predict` | Target | `reconstruct` |
 |---|---|---|---|---|
-| Total payments, simulated / actual | 1.33 | 1.044 | within 5% | 0.997 |
-| Last payment, simulated / actual | 2.30 | 1.15 | within 10% | 0.98 |
-| Total payments, error per loan (RMSE) | $4,815 | $4,281 | 5% below untrained | $690 |
-| Last payment, error per loan (RMSE) | $5,336 | $4,555 | 5% below untrained | $603 |
+| Total payments, simulated / actual | 1.33 | 1.030 | within 5% | 0.997 |
+| Last payment, simulated / actual | 2.30 | 1.10 | within 10% | 0.98 |
+| Total payments, error per loan (RMSE) | $4,815 | $4,264 | 5% below untrained | $691 |
+| Last payment, error per loan (RMSE) | $5,336 | $4,545 | 5% below untrained | $602 |
 | Last payment month, error per loan (RMSE) | 2.02 | 1.92 | 5% below untrained | 0.0 |
 | Total payments, 90% interval coverage | 94% | 93% | 85-95% | 98% |
 | Last payment, 90% interval coverage | 98% | 96% | 85-95% | 99% |
-| Paid off (actual 9.4%) | 21.7% | 10.4% | within 3 points | 9.4% |
-| Current (actual 86.5%) | 75.9% | 84.8% | within 3 points | 86.6% |
-| Late (actual 2.2%) | 1.8% | 3.2% | within 3 points | 2.3% |
+| Paid off (actual 9.4%) | 21.7% | 10.1% | within 3 points | 9.4% |
+| Current (actual 86.5%) | 75.9% | 85.2% | within 3 points | 86.6% |
+| Late (actual 2.2%) | 1.8% | 3.1% | within 3 points | 2.3% |
 | Charged off (actual 1.8%) | 0.6% | 1.6% | within 3 points | 1.8% |
 
-`predict` fails 3 of the slow checks: last payment total, coverage (narrowly) and month (narrowly). Profit by band, charge-offs by risk band, and rates by age all pass.
+`predict` fails 2 of the slow checks, both narrowly: last payment coverage and month. Last payments only just pass, and vary between training runs: a second random start gave 1.05, and 1.018 for total payments. Treat differences of a few points between versions as noise until checked on another start.
 
-**What the last two steps changed:** lump sums cut the error in reconstructed totals from $1,085 to $690 per loan. Good and bad times raised predicted charge-offs from 1.2% to 1.6%. In exchange, predicted totals went from 1.3% to 4.4% too high.
+**Projection**, checked on 13,209 matured 36-month loans issued since 2015 and projected from month 12: later payments 21.9 installments against 21.8 actual, and charge-offs 10.8% against 11.9%. These loans were trained on.
 
-**Projection**, checked on 13,209 matured 36-month loans issued since 2015 and projected from month 12: later payments 21.9 installments against 21.8 actual, and charge-offs 10.7% against 11.9%. These loans were trained on.
-
-**Forecast for all 100,000 loans:** the 40,079 with a balance owe $419m and are projected to pay $422m more (90% range $410m to $431m). Lifetime profit is $113m ($101m to $122m) on $1,504m lent, before recoveries. Of these open loans, 15% are charged off (13% to 18%). From 200 futures on a sample of 8,000 loans, scaled up. The range leaves out uncertainty in the model itself.
+**Forecast for all 100,000 loans:** the 40,079 with a balance owe $419m and are projected to pay $422m more (90% range $412m to $432m). Lifetime profit is $114m ($104m to $124m) on $1,504m lent, before recoveries. Of these open loans, 15% are charged off (12% to 18%). From 200 futures on a sample of 8,000 loans, scaled up. The range leaves out uncertainty in the model itself.
 
 **Ranking:** on matured 36-month loans, the predicted 12-month default probability finds unprofitable loans with AUC 0.65, no better than sub-grade alone. The AUC of 0.95-0.98 on `main` was hindsight, as each loan was scored from its own outcomes.
 
 Coverage includes the observation noise the model assumes (`OBSERVATION_STD`, $600 for a 36-month loan). Tightening it to $150 or $300 made predictions slightly worse.
 
 ## Known problems
-- **Last payments on 2018 loans are 15% too high.** Slightly too many are simulated as paid off (10.4% against 9.4%), and early payoffs are large. This also makes total payments 4% too high.
-- **Late loans are 1 point too high.** The last quarter before the snapshot is learned as unusually bad for arrears. Some of that may come from how the snapshot reports recent months, and it carries over into the first projected quarters, so forecasts may be slightly pessimistic.
+- **Last payments on 2018 loans are 5-10% too high.** Slightly too many loans pay off (10.1% against 9.4%), above all large ones: 9.3% of loans over $30,000 against 7.9%. Loans issued in 2018 also pay off more slowly than those issued in 2017 at the same age.
+- **Large one-off payments are too rare:** 1.1% of open 2018 loans last paid over 1.5 installments, against 0.4% simulated.
+- **Late loans are 1 point too high.** The last quarter before the snapshot is learned as unusually bad for arrears, though not because the snapshot month is incomplete. Loans that were late and recovered leave no trace in the snapshot, so this may be the only quarter where such arrears show. It carries over into the first projected quarters, so forecasts may be slightly pessimistic.
 - **One credit cycle:** good and bad times are learned from 2007 to 2019, with few loans before 2010, so a severe recession is barely represented.
 - **Outcomes say little about one loan.** With one snapshot per loan, letting loans differ without origination data improved the held-out log likelihood by only 0.0016 per loan. So a projection depends mostly on a loan's inputs, status, balance and age.
 - Recoveries after charge-off are left out of profit.

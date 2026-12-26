@@ -123,12 +123,19 @@ def log_roll_from_start(rolls, num_timesteps):
     return rolls.gather(1, (1 + num_timesteps).clamp(max=7).unsqueeze(1)).squeeze(1)
 
 
+def boost_payoffs(age_offsets, lump_sums):
+    """`age_offsets` for a loan that has already paid a lump sum."""
+    boost = torch.zeros(8, device=age_offsets.device)
+    boost[0] = 1.
+    return age_offsets + boost * lump_sums.payoff_boost
+
+
 def lump_sum_paths(logits, age_offsets, lump_sums, loan_amnt, installments, int_rate, num_timesteps,
                    total_pre_chargeoff, last_pymnt_amnt, last_pymnt_month, status, amount_std):
     """
     Log probability of each loan's outcomes together with a lump sum paid in each month s,
     and the share of the balance it must have been: both (n_loans, n_months, 4). Assumes the
-    loan was up to date before its last payment, month m. The four cases are:
+    loan was up to date from month s until its last payment, in month m. The four cases are:
 
       0. s < m, and the rest was then paid off early
       1. s < m, and normal installments finished the loan early
@@ -162,16 +169,20 @@ def lump_sum_paths(logits, age_offsets, lump_sums, loan_amnt, installments, int_
     # chances of the states around and after the last payment
     log_current = current_log_probs(logits, age_offsets)
     log_probs = torch.log_softmax(logits, -1)
-    before = state_distributions(log_probs.exp(), log_current.exp(), int(m.max()) - 1)[loan, m - 1, 1]
-    log_before = before.clamp(min=1e-30).log().unsqueeze(1)
-    log_move = log_current[loan, m]
+    current = state_distributions(log_probs.exp(), log_current.exp(), int(m.max()))[:, :, 1].clamp(min=1e-30).log()
+    log_boosted = current_log_probs(logits, boost_payoffs(age_offsets, lump_sums))
+    stayed = log_boosted[:, :, 1].cumsum(1)
+    # up to date at month s, and in every month from then to m - 1
+    log_before = current[:, 1:] + stayed[loan, m - 1].unsqueeze(1) - stayed[:, 1:current.shape[1]]
+    log_move = log_boosted[loan, m]
+    log_same_month = (current[loan, m - 1] + log_current[loan, m, 1]).unsqueeze(1)
     months_after = num_timesteps - last_pymnt_month
     rolls = torch.cat([torch.zeros(n, 1, device=device), log_current[
         loan, (last_pymnt_month + 1).clamp(max=log_current.shape[1] - 1), 2:3], torch.stack(
         [log_probs[:, i, i + 1] for i in range(2, 7)], 1)], 1).cumsum(1)
     log_roll = rolls.gather(1, months_after.clamp(0, 6).unsqueeze(1))
     log_status = status_log_probs(device)
-    log_open = log_before + log_move[:, 1:2] + log_roll + log_status[(1 + months_after).clamp(max=7), status].unsqueeze(1)
+    log_after = log_roll + log_status[(1 + months_after).clamp(max=7), status].unsqueeze(1)
     log_settled = log_before + log_status[0, status].unsqueeze(1)
 
     paid_if_settled = (last_month - 1) * installment + share_if_settled * balance + last
@@ -180,8 +191,8 @@ def lump_sum_paths(logits, age_offsets, lump_sums, loan_amnt, installments, int_
     log_joint = torch.stack([
         log_settled + log_move[:, 0:1] + log_total,
         log_settled + log_move[:, 1:2] + log_total,
-        log_open + dist.Normal(installment, std).log_prob(last) - balance.log(),
-        log_open + dist.Normal(last_month * installment + last - installment, std).log_prob(total) - balance.log(),
+        log_before + log_move[:, 1:2] + log_after + dist.Normal(installment, std).log_prob(last) - balance.log(),
+        log_same_month + log_after + dist.Normal(last_month * installment + last - installment, std).log_prob(total) - balance.log(),
     ], 2)
     earlier = s < last_month
     possible = torch.stack([

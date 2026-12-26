@@ -26,7 +26,7 @@ def predict(loans, n_sims=1, device='cpu'):
 
 def _known_offsets(networks, inputs, n_sims):
     path = networks['calendar'].sample_paths(n_sims, quarters_needed(inputs))
-    return monthly_offsets(networks['age_effect'], path, inputs, int(inputs['num_timesteps'].max()))
+    return monthly_offsets(networks['age_effect'], path, networks['calendar'].last_month, inputs, int(inputs['num_timesteps'].max()))
 
 
 @torch.no_grad()
@@ -70,7 +70,7 @@ def project(loans, n_sims=1, device='cpu', extra_months=12):
     logits = construct_transition_logits(networks['decoder'](embeddings))
     months = inputs['num_timesteps']
     age_offsets = _known_offsets(networks, inputs, n_sims)
-    path, _ = sample_known_path(logits, age_offsets, networks['lump_sums'], **scaled(inputs, outcomes))
+    path, (lump_month, _) = sample_known_path(logits, age_offsets, networks['lump_sums'], **scaled(inputs, outcomes))
     states = path[
         months - 1, torch.arange(len(months), device=device)]
     # where a sampled state disagrees with the known status, use the status
@@ -78,7 +78,8 @@ def project(loans, n_sims=1, device='cpu', extra_months=12):
     states = torch.where(STATE_STATUS.to(device)[states] == outcomes['status'], states, known)
 
     balances = torch.tensor(loans.out_prncp.values).repeat(n_sims).to(device)
-    start = {'months': months, 'states': states, 'balances': balances * ((states > 0) & (states < 7))}
+    start = {'months': months, 'states': states, 'balances': balances * ((states > 0) & (states < 7)),
+             'paid_lump': lump_month > 0}
     inputs['num_timesteps'] = (inputs['term'] + extra_months - months).clamp(min=1)
     conditioned = pyro.condition(model, data={'z': embeddings})
     return conditioned(inputs, x, start=start, n_sims=n_sims, **networks)
