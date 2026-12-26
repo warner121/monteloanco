@@ -1,6 +1,7 @@
 """
-Shared runs for the integration tests. The fast run trains once on a small fixed
-sample; the slow run (`pytest -m slow`) uses param_store.pt and every loan.
+Shared runs for the integration tests. The fast run trains once on a fixed sample
+of 20,000 loans; the slow run (`pytest -m slow`) uses param_store.pt. Both train on loans issued
+before 2018 and are checked on loans issued since, at whatever age they had reached.
 """
 from pathlib import Path
 from types import SimpleNamespace
@@ -8,8 +9,10 @@ from types import SimpleNamespace
 import pyro
 import pytest
 
-from monteloanco.data import load_loans
-from monteloanco.simulation import compare_outcomes, compare_status, simulate_outcomes, simulate_prior
+from monteloanco.data import load_loans, split_by_issue_date
+from monteloanco.simulation import (
+    compare_outcomes, compare_status, predict, reconstruct, simulate_outcomes, simulate_prior,
+)
 from monteloanco.training import load_params, train
 
 ROOT = Path(__file__).parents[1]
@@ -17,11 +20,9 @@ ROOT = Path(__file__).parents[1]
 # Checks the current model is known to fail on the fast run. These are targets: they
 # are strict, so once the model passes one the suite fails until it is removed here.
 KNOWN_FAILURES = {
-    'test_portfolio_total[small-last_pymnt_amnt-0.1]': 'last payments are about 27% too high',
-    'test_loan_interval_coverage[small-total_pre_chargeoff]': 'intervals too wide: about 98% coverage',
-    'test_loan_interval_coverage[small-last_pymnt_amnt]': 'intervals too wide: about 99% coverage',
-    'test_status_shares[small]': 'charge-offs are about 4 points too low',
-    'test_profit_by_band[small]': 'worst band is out by about 7% of the amount lent',
+    'test_loan_error_beats_prior[small-last_pymnt_month]': 'only 3% better on young loans',
+    'test_loan_interval_coverage[small-last_pymnt_amnt]': '95.04%, just over the limit of 95%',
+    'test_rates_by_age[small-Charged off]': 'charge-offs on young loans are up to 28% too low, limit 25%',
 }
 
 
@@ -42,28 +43,49 @@ def all_loans():
 
 @pytest.fixture(scope='session')
 def sample(all_loans):
-    return all_loans.sample(2_000, random_state=0).reset_index(drop=True)
+    return all_loans.sample(2_000, random_state=0)
 
 
 @pytest.fixture(scope='session', params=['small', pytest.param('full', marks=pytest.mark.slow)])
-def run(request, all_loans, sample):
-    """Simulated outcomes from the trained model and, as the baseline, the untrained prior."""
+def trained(request, all_loans):
+    """Train or load the model, and choose holdout loans to check it on."""
+    past, holdout = split_by_issue_date(all_loans)
     if request.param == 'small':
-        loans, n_sims = sample, 100
-        train(loans, num_iterations=300, lr=0.02, seed=0, progress=False)
+        train(past.sample(20_000, random_state=0), num_iterations=300, batch_size=2_000, seed=0, progress=False)
+        loans, n_sims = holdout.sample(5_000, random_state=1), 40
     else:
-        loans, n_sims = all_loans, 20
         load_params(ROOT / 'param_store.pt')
+        loans, n_sims = holdout, 20
+    return SimpleNamespace(name=request.param, loans=loans, n_sims=n_sims)
 
+
+def _run(trained, simulator):
     pyro.set_rng_seed(1)
-    outcomes = simulate_outcomes(loans, n_sims=n_sims)
-    prior = simulate_outcomes(loans, simulate_prior, n_sims=n_sims)
+    outcomes = simulate_outcomes(trained.loans, simulator, n_sims=trained.n_sims)
     result = SimpleNamespace(
-        loans=loans,
+        loans=trained.loans,
         outcomes=outcomes,
-        comparison=compare_outcomes(loans, outcomes),
-        prior=compare_outcomes(loans, prior),
-        status=compare_status(loans, outcomes),
+        comparison=compare_outcomes(trained.loans, outcomes),
+        status=compare_status(trained.loans, outcomes),
     )
-    print(f'\ntrained ({request.param})\n{result.comparison.round(3).to_string()}\nprior\n{result.prior.round(3).to_string()}\n{result.status.round(3).to_string()}')
+    print(f'\n{simulator.__name__} ({trained.name})\n{result.comparison.round(3).to_string()}'
+          f'\n{result.status.round(3).to_string()}')
     return result
+
+
+@pytest.fixture(scope='session')
+def predicted(trained):
+    """Simulated without looking at outcomes."""
+    return _run(trained, predict)
+
+
+@pytest.fixture(scope='session')
+def prior(trained):
+    """The baseline: simulated from the untrained, hand-set matrix."""
+    return _run(trained, simulate_prior)
+
+
+@pytest.fixture(scope='session')
+def reconstructed(trained):
+    """Histories sampled to end in each loan's known outcomes."""
+    return _run(trained, reconstruct)

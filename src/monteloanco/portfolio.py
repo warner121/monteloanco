@@ -1,21 +1,27 @@
 import torch
 
-# What is reported about a loan, and the status each of the 8 states stands for
+# What is reported about a loan, and the status each of the 8 states stands for. Lending Club
+# charges loans off after 5 months without a payment, so state 6 already counts as charged off.
 STATUSES = ['Paid off', 'Current', 'Late up to 30 days', 'Late over 30 days', 'Charged off']
-STATE_STATUS = torch.tensor([0, 1, 2, 3, 3, 3, 3, 4])
+STATE_STATUS = torch.tensor([0, 1, 2, 3, 3, 3, 4, 4])
 
 
-def payment_made(old_states, new_states, owed, installments):
+# Smallest share of the balance that counts as a lump sum
+MIN_LUMP_SHARE = 0.02
+
+
+def payment_made(old_states, new_states, owed, installments, clear_below=0.5):
     """
     Payment implied by moving between two states, and whether it settles the loan.
 
     Staying put pays one installment, and each state recovered pays one more. Payments
-    never exceed what is owed. A payment that would leave less than half an installment
-    owing (from rounding, or interest on arrears) clears it, so loans finish at term.
+    never exceed what is owed. A payment that would leave less than `clear_below` of an
+    installment owing (from rounding, or interest on arrears) clears it, so loans finish at
+    term. After a lump sum the final installment can be any size, so it is set near 0.
     """
     payment = torch.where(new_states < 7, (old_states - new_states + 1).clamp(min=0) * installments, 0.)
     prepaid = new_states == 0
-    settled = prepaid | ((payment > 0) & (owed - payment < 0.5 * installments))
+    settled = prepaid | ((payment > 0) & (owed - payment < clear_below * installments))
     return torch.where(settled, owed, payment), settled
 
 
@@ -30,7 +36,7 @@ class Portfolio:
     Role in the generative model
     ----------------------------
     Given per-loan transition logits theta_i (a deterministic function of the
-    latent logit perturbation alpha_i), the simulator propagates each loan through
+    latent embedding z_i), the simulator propagates each loan through
     its delinquency states and accumulates:
 
       * hidden_states_history  -- latent delinquency-state sequence
@@ -41,11 +47,19 @@ class Portfolio:
     """
 
     def __init__(self, loan_amnt, installments, int_rate,
-                 num_timesteps=60, device='cuda:0', scaling_factor=1_000_000):
+                 num_timesteps=60, term=None, issue_month=None, device='cuda:0', scaling_factor=1_000_000, start=None, lump_sums=None):
+        """Loans start up to date and owing `loan_amnt`, or part-way through from `start` (see `model`).
+
+        `lump_sums` is the month (of this simulation) in which each loan pays a lump sum on top
+        of its installment, if up to date then, and the share of its balance paid.
+        """
+        self.lump_sums = lump_sums
+        self.clear_below = torch.full((len(loan_amnt),), 0.5, device=device)
         self.batch_size = len(loan_amnt)
         self.loan_amnt = loan_amnt / scaling_factor
         self.installments = installments / scaling_factor
         self.int_rate = int_rate
+        self.term, self.issue_month = term, issue_month  # not needed for payments
         self.device = device
         self.scaling_factor = scaling_factor
 
@@ -59,10 +73,17 @@ class Portfolio:
 
         self.max_timesteps = self.num_timesteps.max().item()
 
-        self.current_balances = self.loan_amnt.clone()
+        self.current_balances = self.loan_amnt.clone() if start is None else start['balances'] / scaling_factor
         self.current_interest_owed = torch.zeros(self.batch_size, device=device)
         # Latent delinquency states: initialised to state 1 (current) for all loans.
-        self.current_hidden_states = torch.ones(self.batch_size, dtype=torch.int32, device=device)
+        self.current_hidden_states = torch.ones(self.batch_size, dtype=torch.long, device=device)
+        if start is not None:
+            self.current_hidden_states = start['states'].clone()
+            if 'paid_lump' in start:
+                self.clear_below = torch.where(start['paid_lump'], 0.01, self.clear_below)
+            # late loans owe interest for each payment missed
+            missed = (start['states'] - 1).clamp(min=0) * (start['states'] < 7)
+            self.current_interest_owed = self.current_balances * int_rate / 1200 * missed
 
         self.balances_history = [self.current_balances.clone()]
         self.interest_paid_history = [torch.zeros(self.batch_size, device=device)]
@@ -91,8 +112,15 @@ class Portfolio:
         self.accrue_interest()
         payment, settled = payment_made(
             self.current_hidden_states, new_hidden_states,
-            self.current_balances + self.current_interest_owed, self.installments,
+            self.current_balances + self.current_interest_owed, self.installments, self.clear_below,
         )
+        if self.lump_sums is not None:
+            month, share = self.lump_sums
+            pays = (month == len(self.payments_history)) & ~settled & (self.clear_below == 0.5) \
+                & (self.current_hidden_states == 1) & (new_hidden_states == 1)
+            owed = self.current_balances + self.current_interest_owed - payment
+            payment = payment + pays * share * owed
+            self.clear_below = torch.where(pays, 0.01, self.clear_below)
         new_hidden_states = torch.where(settled, 0, new_hidden_states)
         interest_paid, principal_paid, new_balance = self.apply_payment(payment)
         # clear settled loans exactly, so rounding cannot leave a residue to be paid later

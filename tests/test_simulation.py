@@ -1,51 +1,166 @@
 """Does the trained model reproduce what the loans actually paid?"""
+from functools import partial
+
 import numpy as np
 import pandas as pd
+import pyro
 import pytest
 import torch
 
 from monteloanco import Template
-from monteloanco.likelihood import last_payment_paths
-from monteloanco.portfolio import STATE_STATUS, STATUSES
-from monteloanco.simulation import simulate_matrix, simulated_profit
+from monteloanco.data import loan_tensors, observed_outcomes, origination_tensor
+from monteloanco.likelihood import last_payment_paths, outcome_log_prob
+from monteloanco.model import model, observation_std, scaled
+from monteloanco.portfolio import STATE_STATUS, STATUSES, Portfolio
+from monteloanco.scoring import default_probability, loan_embeddings
+from monteloanco.simulation import event_rates_by_age, project, simulate_matrix, simulate_outcomes, simulated_profit
+from monteloanco.training import build_networks, trained_features, trained_networks
+from monteloanco.transitions import AgeEffectNet
 
 OUTCOMES = ['total_pre_chargeoff', 'last_pymnt_amnt']
 
 
 @pytest.mark.parametrize('outcome, tolerance', [('total_pre_chargeoff', 0.05), ('last_pymnt_amnt', 0.10)])
-def test_portfolio_total(run, outcome, tolerance):
-    assert run.comparison.ratio[outcome] == pytest.approx(1, abs=tolerance)
+def test_portfolio_total(predicted, outcome, tolerance):
+    assert predicted.comparison.ratio[outcome] == pytest.approx(1, abs=tolerance)
 
 
 @pytest.mark.parametrize('outcome', OUTCOMES + ['last_pymnt_month'])
-def test_loan_error_beats_prior(run, outcome):
-    assert run.comparison.rmse[outcome] < 0.95 * run.prior.rmse[outcome]
+def test_loan_error_beats_prior(predicted, prior, outcome):
+    assert predicted.comparison.rmse[outcome] < 0.95 * prior.comparison.rmse[outcome]
 
 
 @pytest.mark.parametrize('outcome', OUTCOMES)
-def test_loan_interval_coverage(run, outcome):
+def test_loan_interval_coverage(predicted, outcome):
     """The central 90% of simulations should contain the actual value for about 90% of loans."""
-    assert 0.85 <= run.comparison.coverage[outcome] <= 0.95
+    assert 0.85 <= predicted.comparison.coverage[outcome] <= 0.95
 
 
-def test_status_shares(run):
+def test_status_shares(predicted):
     """The share of loans in each status at the end of the observed months, to within 3 points."""
-    error = run.status.simulated - run.status.actual
+    error = predicted.status.simulated - predicted.status.actual
     assert error.abs().max() < 0.03, f'error by status: {error.round(3).to_dict()}'
 
 
-def test_profit_by_band(run):
+def test_profit_by_band(predicted):
     """
     Rank loans by simulated return, split them into 5 bands, and compare each band's
     simulated with actual profit, to within 5% of the amount lent. (Profit overall
     differs from total payments only by the fixed amount lent, so is covered above.)
     """
-    lent = run.loans.loan_amnt
-    simulated = pd.Series(simulated_profit(run.loans, run.outcomes).mean(0), index=run.loans.index)
-    actual = run.loans.total_pre_chargeoff - lent
+    lent = predicted.loans.loan_amnt
+    simulated = pd.Series(simulated_profit(predicted.loans, predicted.outcomes).mean(0), index=lent.index)
+    actual = predicted.loans.total_pre_chargeoff - lent
     band = pd.qcut(simulated / lent, 5, labels=False)
     error = (simulated - actual).groupby(band).sum() / lent.groupby(band).sum()
     assert error.abs().max() < 0.05, f'error by band: {error.round(3).tolist()}'
+
+
+def test_charge_offs_by_risk_band(predicted):
+    """
+    Rank loans by their predicted 12-month default probability, split them into 5 bands,
+    and compare simulated with actual charge-offs in each, to within 3 points.
+    """
+    score = default_probability(predicted.loans).numpy()
+    band = pd.qcut(pd.Series(score).rank(method='first'), 5, labels=False)
+    simulated = pd.Series((predicted.outcomes['status'] == 4).mean(0)).groupby(band).mean()
+    actual = pd.Series(observed_outcomes(predicted.loans).status.values == 4).groupby(band).mean()
+    table = pd.DataFrame({'simulated': simulated, 'actual': actual}).round(3)
+    print(f'\ncharge-offs by risk band\n{table.to_string()}')
+    assert (simulated - actual).abs().max() < 0.03, table.to_dict('list')
+
+
+@pytest.mark.parametrize('status', ['Paid off', 'Charged off'])
+def test_rates_by_age(predicted, status):
+    """Monthly payoff and charge-off rates at each range of loan ages, to within 25%."""
+    rates = event_rates_by_age(predicted.loans, predicted.outcomes, STATUSES.index(status),
+                               ages=((1, 3), (4, 6), (7, 9)))
+    print(f'\n{status}, monthly rate by age\n{rates.round(4).to_string()}')
+    assert (rates.simulated / rates.actual - 1).abs().max() < 0.25, rates.round(4).to_dict('list')
+
+
+def test_projection_from_part_way(trained, all_loans):
+    """
+    Take 36-month loans issued since 2015 that have reached term, and project them from month 12 as if
+    up to date then, knowing nothing later. Both sides count only loans that paid again after
+    month 12, as the real loans' status at month 12 is not known. No holdout loan is old
+    enough, so these were trained on, but the model has nothing specific to any one loan.
+    """
+    loans = all_loans[(all_loans.issue_d >= '2015-01-01') & (all_loans.term_numeric == 36) & (all_loans.n_report_d == 36)]
+    age, n_sims = 12, 10
+    inputs = loan_tensors(loans, n_sims=n_sims)
+    rate, growth = inputs['int_rate'] / 1200, (1 + inputs['int_rate'] / 1200) ** age
+    balances = inputs['loan_amnt'] * growth - inputs['installments'] * (growth - 1) / rate
+    inputs['num_timesteps'] = inputs['num_timesteps'] - age
+    months = torch.full_like(inputs['term'], age)
+    pyro.set_rng_seed(1)
+    with torch.no_grad():
+        portfolio = model(inputs, origination_tensor(loans, trained_features(), n_sims=n_sims), **trained_networks(),
+                          n_sims=n_sims, start={'months': months, 'states': torch.ones_like(months), 'balances': balances})
+    paid_again = (portfolio.get_last_payment_month() > 0).numpy()
+    total = portfolio.get_total_pre_chargeoff().numpy() * portfolio.scaling_factor
+
+    observed = observed_outcomes(loans)
+    kept = observed.last_pymnt_month > age
+    actual = (observed.total_pre_chargeoff - age * loans.installment)[kept] / loans.installment[kept]
+    simulated = total[paid_again] / inputs['installments'].numpy()[paid_again]
+    charged_off = (portfolio.get_status().numpy()[paid_again] == 4).mean(), (observed.status[kept] == 4).mean()
+    print(f'\nprojected from month 12: installments paid after, simulated {simulated.mean():.2f}, actual '
+          f'{actual.mean():.2f}; charged off, simulated {charged_off[0]:.3f}, actual {charged_off[1]:.3f}; {kept.sum()} loans')
+    assert simulated.mean() == pytest.approx(actual.mean(), rel=0.05)
+    assert charged_off[0] == pytest.approx(charged_off[1], abs=0.03)
+
+
+def test_recession_raises_charge_offs(trained):
+    """In a recession, charge-offs of up-to-date loans should rise by about its multiple while it lasts."""
+    loans = trained.loans[trained.loans.loan_status == 'Current'].head(5_000)
+    rate, paid = [], []
+    for recession in (None, (2., 6)):
+        pyro.set_rng_seed(0)
+        outcomes = simulate_outcomes(loans, partial(project, recession=recession), n_sims=10)
+        # months are counted from the snapshot, and the last payment comes the month before falling behind
+        last = outcomes['last_pymnt_month']
+        still_paying = sum((last >= month).sum() for month in range(18))
+        rate.append(((outcomes['status'] == 4) & (last < 18)).sum() / still_paying)
+        paid.append(outcomes['total_pre_chargeoff'].sum())
+    assert rate[1] / rate[0] == pytest.approx(2, rel=0.15)
+    assert paid[1] < paid[0]
+
+
+def test_projection_to_maturity(trained):
+    """
+    Projections start from the known balance, close nearly every loan by the end, and leave
+    closed loans alone.
+    """
+    loans = trained.loans.sample(2_000, random_state=0)
+    pyro.set_rng_seed(1)
+    portfolio = project(loans, n_sims=5)
+    closed = np.tile(loans.loan_status.str.contains('Paid|Charged').values, 5)
+    dollars = portfolio.scaling_factor
+    np.testing.assert_allclose(portfolio.balances_history[0] * dollars, np.tile(loans.out_prncp, 5), rtol=1e-4)
+    assert (portfolio.get_total_pre_chargeoff().numpy()[closed] == 0).all()
+    assert np.isin(portfolio.get_status().numpy()[~closed], [0, 4]).mean() > 0.98
+
+
+def test_reconstruction_ends_as_known(reconstructed):
+    """Reconstructed histories should end in each loan's known month, status and total paid."""
+    actual = observed_outcomes(reconstructed.loans)
+    assert (reconstructed.outcomes['last_pymnt_month'] == actual.last_pymnt_month.values).mean() > 0.99
+    assert reconstructed.status.matched[['Paid off', 'Charged off']].min() > 0.95
+    assert reconstructed.comparison.ratio.total_pre_chargeoff == pytest.approx(1, abs=0.01)
+
+
+def test_young_loans_stay_near_prior(trained):
+    """
+    A loan that is current after 3 months or less says little, so its outcomes should
+    hardly move its embedding, and less than those of loans that were charged off.
+    """
+    shift = loan_embeddings(trained.loans, known_outcomes=True) - loan_embeddings(trained.loans)
+    shift = shift.norm(dim=1).numpy()
+    young = (trained.loans.n_report_d <= 3) & (trained.loans.loan_status == 'Current')
+    charged_off = trained.loans.loan_status == 'Charged Off'
+    assert np.median(shift[young]) < 0.5
+    assert np.median(shift[young]) < np.median(shift[charged_off])
 
 
 def test_cashflows_are_consistent(sample):
@@ -79,12 +194,22 @@ def test_cashflows_are_consistent(sample):
 def test_likelihood_matches_simulation():
     """
     The likelihood used in training sums over paths instead of sampling them. For one loan,
-    its probability of every last payment month and status should match simulated shares.
+    its probability of every last payment month and status should match simulated shares,
+    including when the chances of paying off and falling into arrears change with age.
     """
     torch.manual_seed(0)
     term, n_sims = 36, 100_000
-    loan = pd.DataFrame({'loan_amnt': [5000], 'int_rate': [9.5], 'installment': [159.95], 'n_report_d': [term]})
-    portfolio = simulate_matrix(loan, Template.DEMO_PROBS, n_sims=n_sims)
+    loan = pd.DataFrame({'loan_amnt': [5000], 'int_rate': [9.5], 'installment': [159.95], 'n_report_d': [term], 'term_numeric': [term]})
+    age_effect = AgeEffectNet()
+    with torch.no_grad():
+        age_effect.start[:] = torch.tensor([-1., 1.5])
+        age_effect.slope[:] = torch.tensor([2., -1.])
+        age_offsets = age_effect(torch.tensor([term]), term)
+    portfolio = Portfolio(**loan_tensors(loan, n_sims=n_sims), device='cpu')
+    for t in range(1, term + 1):
+        states = portfolio.current_hidden_states
+        logits = Template.DEMO_LOGITS[states] + (states == 1).unsqueeze(1) * age_offsets[0, t]
+        portfolio.step(torch.distributions.Categorical(logits=logits).sample())
     shape = (term + 1, len(STATUSES))
     simulated = torch.zeros(shape).index_put_(
         (portfolio.get_last_payment_month(), portfolio.get_status()), torch.ones(n_sims), accumulate=True) / n_sims
@@ -92,7 +217,7 @@ def test_likelihood_matches_simulation():
     months = torch.arange(term + 1)
     terms = [torch.full((term + 1,), float(loan[name][0])) for name in ('loan_amnt', 'installment', 'int_rate')]
     log_path, total, last, final = last_payment_paths(
-        Template.DEMO_LOGITS.expand(term + 1, 8, 8), *terms, torch.full((term + 1,), term), months)
+        Template.DEMO_LOGITS.expand(term + 1, 8, 8), age_offsets.expand(term + 1, -1, -1), *terms, torch.full((term + 1,), term), months)
     path = log_path.exp()
     exact = torch.zeros(shape).index_put_(
         (months.view(-1, 1, 1).expand_as(final), STATE_STATUS[final]), path, accumulate=True)
@@ -103,3 +228,34 @@ def test_likelihood_matches_simulation():
     assert (path * total).sum().item() == pytest.approx(
         portfolio.get_total_pre_chargeoff().mean().item() * dollars, rel=0.01)
     assert (path * last).sum().item() == pytest.approx(portfolio.get_last_payment().mean().item() * dollars, rel=0.02)
+
+
+def test_likelihood_recognises_lump_sums(sample):
+    """Loans simulated with a known chance of a lump sum should fit that chance better than others."""
+    torch.manual_seed(0)
+    pyro.set_rng_seed(0)
+    nets = build_networks(0, 3)
+    for parameter in nets['decoder'].parameters():
+        parameter.data.zero_()
+    loans, x = loan_tensors(sample, n_sims=3), origination_tensor(sample, (), n_sims=3)
+    with torch.no_grad():
+        nets['lump_sums'].logit_rate.fill_(-4.)
+        nets['calendar'].mean.zero_()
+        nets['calendar'].log_spread.fill_(-10.)
+        portfolio = model(loans, x, **nets)
+        noise = observation_std(loans['num_timesteps'])
+        dollars = portfolio.scaling_factor
+        outcomes = {
+            'total_pre_chargeoff': portfolio.get_total_pre_chargeoff() * dollars + noise * torch.randn(len(noise)),
+            'last_pymnt_amnt': portfolio.get_last_payment() * dollars + noise * torch.randn(len(noise)),
+            'last_pymnt_month': portfolio.get_last_payment_month(),
+            'status': portfolio.get_status(),
+        }
+        logits = Template.DEMO_LOGITS.expand(len(noise), 8, 8)
+        age_offsets = nets['age_effect'](loans['term'], int(loans['num_timesteps'].max()))
+        fit = {}
+        for logit_rate in (-5., -4., -3.):
+            nets['lump_sums'].logit_rate.fill_(logit_rate)
+            fit[logit_rate] = outcome_log_prob(
+                logits, age_offsets, nets['lump_sums'], **scaled(loans, outcomes)).mean().item()
+    assert max(fit, key=fit.get) == -4., fit

@@ -5,51 +5,106 @@ import pyro
 import torch
 from sklearn.metrics import r2_score, root_mean_squared_error
 
-from .data import loan_tensors, observed_outcomes
-from .model import guide, model, observation_std
-from .portfolio import STATUSES, Portfolio
-from .training import BATCH_ID, loan_embeddings, trained_decoder
+from .data import loan_tensors, observed_outcomes, origination_tensor, outcome_tensors
+from .likelihood import sample_known_path
+from .model import guide, model, monthly_offsets, observation_std, quarters_needed, scaled
+from .portfolio import STATE_STATUS, STATUSES, Portfolio
+from .training import trained_features, trained_networks
+from .transitions import Template, construct_transition_logits
 
 
 @torch.no_grad()
-def simulate(loans, n_sims=1, device='cpu'):
+def predict(loans, n_sims=1, device='cpu'):
     """
-    Simulate each loan `n_sims` times over the months it was observed, from its
-    trained parameters, which are found by row number (`loans.index`). Returns the
-    Portfolio, whose columns are the full set of loans repeated `n_sims` times.
+    Simulate each loan `n_sims` times over its `n_report_d` months from the trained model
+    alone, without looking at its outcomes. Returns the Portfolio, whose columns are the
+    full set of loans repeated `n_sims` times.
     """
-    inputs = dict(
-        batch_id=BATCH_ID,
-        embedding_size=loan_embeddings().shape[1],
-        transition_net=trained_decoder(),
-        **loan_tensors(loans, device, n_sims),
-    )
-    offsets = pyro.poutine.trace(guide).get_trace(**inputs)
-    return pyro.poutine.replay(model, trace=offsets)(**inputs)
+    x = origination_tensor(loans, trained_features(), device, n_sims)
+    return model(loan_tensors(loans, device, n_sims), x, n_sims=n_sims, **trained_networks())
+
+
+def _known_offsets(networks, inputs, embeddings, n_sims):
+    path = networks['calendar'].sample_paths(n_sims, quarters_needed(inputs))
+    return monthly_offsets(networks['age_effect'], path, networks['calendar'].snapshot_effect, inputs, int(inputs['num_timesteps'].max()), embeddings)
 
 
 @torch.no_grad()
-def simulate_prior(loans, n_sims=1, device='cpu'):
+def reconstruct(loans, n_sims=1, device='cpu'):
     """
-    As `simulate`, but from the model before it has seen any outcomes. The global
-    prior scale is drawn once per call, so is shared by all loans and simulations.
+    As `predict`, but sampling only histories that end in each loan's known outcomes, to
+    show what is likely to have happened in each past month. Not a prediction.
     """
-    return model(batch_id=BATCH_ID, transition_net=torch.nn.Identity(), **loan_tensors(loans, device, n_sims))
+    inputs, outcomes = loan_tensors(loans, device, n_sims), outcome_tensors(loans, device, n_sims)
+    x, networks = origination_tensor(loans, trained_features(), device, n_sims), trained_networks()
+    embeddings = guide(inputs, x, outcomes, **networks)
+    logits = construct_transition_logits(networks['decoder'](embeddings))
+    age_offsets = _known_offsets(networks, inputs, embeddings, n_sims)
+    path, lump_sums = sample_known_path(logits, age_offsets, networks['lump_sums'], **scaled(inputs, outcomes))
+    portfolio = Portfolio(**inputs, device=device, lump_sums=lump_sums)
+    for states in path:
+        portfolio.step(states)
+    return portfolio
+
+
+def to_maturity(loans, extra_months=12):
+    """
+    The same loans, to be simulated from issue to the end of their term, and `extra_months`
+    more for late loans to finish.
+    """
+    return loans.assign(n_report_d=loans.term_numeric + extra_months)
+
+
+@torch.no_grad()
+def project(loans, n_sims=1, device='cpu', extra_months=12, recession=None):
+    """
+    Simulate existing loans on from the snapshot to the end of their term, and `extra_months`
+    more for late loans to finish. Returns the Portfolio of months after the snapshot only.
+
+    Each loan starts from its known status and outstanding principal, with its embedding
+    drawn from the guide. The status "late over 30 days" covers several states, so the
+    state is drawn from histories that fit the loan's outcomes. Closed loans pay nothing.
+
+    `recession`, (multiple, quarters), tests a recession that starts straight after the snapshot:
+    arrears run at `multiple` times normal for that many quarters.
+    """
+    inputs, outcomes = loan_tensors(loans, device, n_sims), outcome_tensors(loans, device, n_sims)
+    x, networks = origination_tensor(loans, trained_features(), device, n_sims), trained_networks()
+    embeddings = guide(inputs, x, outcomes, **networks)
+    logits = construct_transition_logits(networks['decoder'](embeddings))
+    months = inputs['num_timesteps']
+    age_offsets = _known_offsets(networks, inputs, embeddings, n_sims)
+    path, (lump_month, _) = sample_known_path(logits, age_offsets, networks['lump_sums'], **scaled(inputs, outcomes))
+    states = path[
+        months - 1, torch.arange(len(months), device=device)]
+    # where a sampled state disagrees with the known status, use the status
+    known = torch.tensor([0, 1, 2, 3, 7], device=device)[outcomes['status']]
+    states = torch.where(STATE_STATUS.to(device)[states] == outcomes['status'], states, known)
+
+    balances = torch.tensor(loans.out_prncp.values).repeat(n_sims).to(device)
+    start = {'months': months, 'states': states, 'balances': balances * ((states > 0) & (states < 7)),
+             'paid_lump': lump_month > 0}
+    inputs['num_timesteps'] = (inputs['term'] + extra_months - months).clamp(min=1)
+    conditioned = pyro.condition(model, data={'z': embeddings})
+    return conditioned(inputs, x, start=start, n_sims=n_sims, recession=recession, **networks)
 
 
 @torch.no_grad()
 def simulate_matrix(loans, probs, n_sims=1, device='cpu'):
-    """As `simulate`, but with one given (8, 8) transition matrix for every loan."""
-    tensors = loan_tensors(loans, device, n_sims)
-    del tensors['batch_idx']
-    portfolio = Portfolio(**tensors)
+    """As `predict`, but with one given (8, 8) transition matrix for every loan."""
+    portfolio = Portfolio(**loan_tensors(loans, device, n_sims), device=device)
     for _ in range(portfolio.max_timesteps):
         states = torch.distributions.Categorical(probs.to(device)[portfolio.current_hidden_states]).sample()
         portfolio.step(states)
     return portfolio
 
 
-def simulate_outcomes(loans, simulator=simulate, n_sims=100, device='cpu', max_rows=100_000):
+def simulate_prior(loans, n_sims=1, device='cpu'):
+    """The untrained baseline: the hand-set matrix for every loan."""
+    return simulate_matrix(loans, Template.DEMO_PROBS, n_sims, device)
+
+
+def simulate_outcomes(loans, simulator=predict, n_sims=100, device='cpu', max_rows=100_000):
     """
     Simulate the four outcomes in `observed_outcomes`, with amounts in dollars, working
     in chunks to limit memory. Returns arrays of shape (n_sims, n_loans).
@@ -111,6 +166,23 @@ def compare_status(loans, outcomes):
         'simulated': (simulated == code).mean(),
         'matched': (simulated[:, actual == code] == code).mean() if (actual == code).any() else np.nan,
     } for code in range(len(STATUSES))], index=STATUSES)
+
+
+def event_rates_by_age(loans, outcomes, status, ages=((1, 6), (7, 12), (13, 24), (25, 35))):
+    """
+    Monthly rate at which loans make their last payment and end in `status` (an index into
+    STATUSES), actual and simulated, by range of loan ages. As a share of loans still paying.
+    """
+    observed = observed_outcomes(loans)
+
+    def rates(month, final):
+        return [((month >= a) & (month <= b) & (final == status)).sum()
+                / sum((month >= m).sum() for m in range(a, b + 1)) for a, b in ages]
+
+    return pd.DataFrame({
+        'actual': rates(observed.last_pymnt_month.values, observed.status.values),
+        'simulated': rates(outcomes['last_pymnt_month'], outcomes['status']),
+    }, index=[f'{a}-{b}' for a, b in ages])
 
 
 def simulated_profit(loans, outcomes):
