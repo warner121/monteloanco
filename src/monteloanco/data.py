@@ -7,6 +7,9 @@ LOAN_COLUMNS = [
     'id', 'loan_amnt', 'int_rate', 'installment', 'n_report_d', 'total_pre_chargeoff', 'last_pymnt_amnt',
     'last_pymnt_month', 'loan_status', 'issue_d', 'term_numeric', 'grade', 'sub_grade', 'out_prncp',
     'unpaid_principal', 'net_recoveries',
+    # credit file at the time of application
+    'annual_inc', 'dti', 'emp_years', 'home_ownership', 'fico_range_low', 'credit_age', 'acc_open_past_24mths',
+    'num_tl_op_past_12m', 'mort_acc', 'revol_bal', 'bc_util', 'total_bal_ex_mort',
 ]
 
 def sub_grade_number(loans):
@@ -14,17 +17,41 @@ def sub_grade_number(loans):
     return 5 * loans.sub_grade.str[0].map('ABCDEFG'.index) + loans.sub_grade.str[1].astype(int)
 
 
-# What the scorecard may see, each known at origination and scaled to roughly unit size
+def _scaled(name, centre, width, log=False, low=0., high=np.inf):
+    """A credit file field scaled to roughly unit size, with missing values set to the centre."""
+    def feature(loans):
+        values = loans[name].astype(float).clip(low, high)
+        return (((np.log1p(values) if log else values) - centre) / width).fillna(0.)
+    return feature
+
+
+# What the scorecard may see, each known at origination and scaled to roughly unit size.
+# State, zip code and job title are left out: they can stand in for race, and so lead to unfair lending.
 FEATURES = {
     'int_rate': lambda loans: (loans.int_rate - 13) / 5,
     'term_60': lambda loans: loans.term_numeric == 60,
     'sub_grade': lambda loans: (sub_grade_number(loans) - 11) / 6,
     'log_amount': lambda loans: np.log(loans.loan_amnt / 12_000),
+    'income': _scaled('annual_inc', 11.1, 0.5, log=True, low=5_000, high=1_000_000),
+    'debt_to_income': _scaled('dti', 18, 8.5, high=60),
+    'years_employed': _scaled('emp_years', 6, 3.7),
+    'not_employed': lambda loans: loans.emp_years.isna(),  # or left blank
+    'rents': lambda loans: loans.home_ownership == 'RENT',
+    'fico': _scaled('fico_range_low', 695, 31),
+    'credit_age': _scaled('credit_age', 2.8, 0.45, log=True),
+    'accounts_opened_24m': _scaled('acc_open_past_24mths', 1.6, 0.6, log=True),
+    'accounts_opened_12m': _scaled('num_tl_op_past_12m', 1., 0.55, log=True),
+    'mortgages': _scaled('mort_acc', 0.75, 0.7, log=True),
+    'card_balances': _scaled('revol_bal', 9.3, 1.1, log=True),
+    'card_utilisation': _scaled('bc_util', 59, 28, high=150),
+    'non_mortgage_debt': _scaled('total_bal_ex_mort', 10.5, 0.9, log=True),
+    'no_account_detail': lambda loans: loans.acc_open_past_24mths.isna(),  # most loans before 2012
 }
+CREDIT_FILE = tuple(FEATURES)[list(FEATURES).index('income'):]
 
 # Interest rate is left out: it nearly repeats sub-grade, but Lending Club changed the rate it
 # charged each sub-grade, so using it in loans issued since 2016 understates high-risk losses.
-DEFAULT_FEATURES = ('sub_grade', 'term_60', 'log_amount')
+DEFAULT_FEATURES = ('sub_grade', 'term_60', 'log_amount', *CREDIT_FILE)
 
 HOLDOUT_START = '2018-01-01'
 
@@ -78,6 +105,12 @@ def prepare_snapshot(df):
     # for charged-off loans, what was lost, and what has been collected since, after fees
     df['unpaid_principal'] = df.loan_amnt - df.total_rec_prncp
     df['net_recoveries'] = df.recoveries - df.collection_recovery_fee
+
+    # credit file fields that need converting to numbers
+    opened = pd.to_datetime(df.earliest_cr_line, format='%b-%Y', errors='coerce')
+    df['credit_age'] = (df.issue_d - opened).dt.days / 365.25
+    years = df.emp_length.str.extract(r'(\d+)', expand=False).astype(float)
+    df['emp_years'] = years.mask(df.emp_length.str.startswith('<', na=False), 0.)
     return df
 
 
