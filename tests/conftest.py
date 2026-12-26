@@ -21,6 +21,9 @@ ROOT = Path(__file__).parents[1]
 # are strict, so once the model passes one the suite fails until it is removed here.
 KNOWN_FAILURES = {
     'test_loan_error_beats_prior[small-last_pymnt_month]': 'only 3% better on young loans',
+    'test_loan_error_beats_prior[small-total_pre_chargeoff]': 'only 3% better than the hand-set matrix',
+    'test_loan_error_beats_prior[small-last_pymnt_amnt]': 'only 4% better than the hand-set matrix',
+    'test_rates_by_age[small-Charged off]': '27% too high in months 7-9, limit 25%',
 }
 
 

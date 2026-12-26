@@ -22,7 +22,8 @@ class Template:
 
     DEMO_PROBS / DEMO_LOGITS
         Transition probabilities set by hand from domain knowledge, and their logs after
-        masking. Training starts from here, and learns offsets for the portfolio and
+        masking. Few late loans catch up, so about 12% of loans are charged off by
+        month 36 and 16% by month 60. Training starts from here, and learns offsets for the portfolio and
         for each loan. Neither tensor is a learnable parameter.
     """
 
@@ -37,13 +38,13 @@ class Template:
     ])
 
     DEMO_PROBS = torch.tensor([
-        [1.000, 0.000, 0.00, 0.00, 0.00, 0.00, 0.00],
-        [0.030, 0.960, 0.01, 0.00, 0.00, 0.00, 0.00],
-        [0.025, 0.325, 0.05, 0.60, 0.00, 0.00, 0.00],
-        [0.020, 0.340, 0.00, 0.04, 0.60, 0.00, 0.00],
-        [0.015, 0.355, 0.00, 0.00, 0.03, 0.60, 0.00],
-        [0.010, 0.370, 0.00, 0.00, 0.00, 0.02, 0.60],
-        [0.000, 0.000, 0.00, 0.00, 0.00, 0.00, 1.00],
+        [1.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00],
+        [0.02, 0.97, 0.01, 0.00, 0.00, 0.00, 0.00],
+        [0.01, 0.20, 0.25, 0.54, 0.00, 0.00, 0.00],
+        [0.01, 0.10, 0.00, 0.10, 0.79, 0.00, 0.00],
+        [0.01, 0.05, 0.00, 0.00, 0.05, 0.89, 0.00],
+        [0.01, 0.05, 0.00, 0.00, 0.00, 0.05, 0.89],
+        [0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 1.00],
     ])
 
     @staticmethod
