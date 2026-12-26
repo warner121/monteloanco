@@ -1,7 +1,7 @@
 """
 Shared runs for the integration tests. The fast run trains once on a small fixed
 sample; the slow run (`pytest -m slow`) uses param_store.pt. Both train on loans issued
-before 2016 and are checked on loans issued since.
+before 2018 and are checked on loans issued since, at whatever age they had reached.
 """
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,12 +20,10 @@ ROOT = Path(__file__).parents[1]
 # Checks the current model is known to fail on the fast run. These are targets: they
 # are strict, so once the model passes one the suite fails until it is removed here.
 KNOWN_FAILURES = {
-    'test_loan_error_beats_prior[small-last_pymnt_month]': 'only 2% better, as every loan has the same prior',
-    'test_status_shares[small]': 'payoffs are about 3 points too high since 2016',
-    'test_charge_offs_by_risk_band[small]': 'riskiest band charges off 4 points too little since 2016',
-    'test_rates_by_age[small-Paid off]': 'loans since 2016 pay off faster than earlier ones in the first year',
-    'test_rates_by_age[small-Charged off]': 'loans since 2016 charge off faster than earlier ones',
-    'test_profit_by_band[small]': 'worst band is out by about 6% of the amount lent',
+    'test_portfolio_total[small-last_pymnt_amnt-0.1]': 'last payments are about 11% too high on young loans',
+    'test_loan_error_beats_prior[small-last_pymnt_month]': 'only 3% better on young loans',
+    'test_rates_by_age[small-Charged off]': 'charge-offs in the first months are about half the actual rate',
+    'test_reconstruction_ends_as_known[small]': 'totals are 2% low, as borrowers paying ahead of schedule are not modelled',
 }
 
 

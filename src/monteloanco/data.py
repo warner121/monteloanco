@@ -1,19 +1,31 @@
 """Preparing the Lending Club snapshot and loading the samples derived from it."""
+import numpy as np
 import pandas as pd
 import torch
 
 LOAN_COLUMNS = [
     'id', 'loan_amnt', 'int_rate', 'installment', 'n_report_d', 'total_pre_chargeoff', 'last_pymnt_amnt',
-    'last_pymnt_month', 'loan_status', 'issue_d', 'term_numeric', 'grade', 'sub_grade',
+    'last_pymnt_month', 'loan_status', 'issue_d', 'term_numeric', 'grade', 'sub_grade', 'out_prncp',
 ]
+
+def sub_grade_number(loans):
+    """Sub-grade from 1 (A1, safest) to 35 (G5)."""
+    return 5 * loans.sub_grade.str[0].map('ABCDEFG'.index) + loans.sub_grade.str[1].astype(int)
+
 
 # What the scorecard may see, each known at origination and scaled to roughly unit size
 FEATURES = {
     'int_rate': lambda loans: (loans.int_rate - 13) / 5,
     'term_60': lambda loans: loans.term_numeric == 60,
+    'sub_grade': lambda loans: (sub_grade_number(loans) - 11) / 6,
+    'log_amount': lambda loans: np.log(loans.loan_amnt / 12_000),
 }
 
-HOLDOUT_START = '2016-01-01'
+# Interest rate is left out: it nearly repeats sub-grade, but Lending Club changed the rate it
+# charged each sub-grade, so using it in loans issued since 2016 understates high-risk losses.
+DEFAULT_FEATURES = ('sub_grade', 'term_60', 'log_amount')
+
+HOLDOUT_START = '2018-01-01'
 
 
 # loan_status in the snapshot, as an index into portfolio.STATUSES
@@ -51,6 +63,11 @@ def prepare_snapshot(df):
 
     # months from issue to the last payment, which can fall after the months observed
     df['last_pymnt_month'] = df.last_pymnt_d.dt.to_period('M').astype('int64') - issue_month
+
+    # Current loans that last paid the month before the snapshot have a payment still to post, not
+    # a missed one, so what is known about them ends a month earlier
+    not_posted = (df.loan_status == 'Current') & (df.last_pymnt_month == df.n_report_d - 1)
+    df.n_report_d -= not_posted.astype(int)
 
     df['total_pre_chargeoff'] = df.total_pymnt - df.recoveries
     return df

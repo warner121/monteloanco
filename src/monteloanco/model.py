@@ -117,11 +117,14 @@ class OutcomeEncoderNet(nn.Module):
 
 
 def model(loans, x, outcomes=None, *, decoder, scorecard, age_effect, encoder=None, n_total=None,
-          scaling_factor=1_000_000):
+          scaling_factor=1_000_000, start=None):
     """
     Generative model for a batch of loans, as set out above. `loans`, `x` and
     `outcomes` are from `loan_tensors`, `origination_tensor` and `outcome_tensors`. With outcomes, for training, it returns
     nothing. Without, it simulates and returns the Portfolio.
+
+    `start` simulates loans on from part-way through: a dict of tensors with each loan's
+    `months` since issue, `states`, and `balances` in dollars.
 
     `n_total` is the number of loans the batch was drawn from, to scale the loss.
     """
@@ -129,7 +132,8 @@ def model(loans, x, outcomes=None, *, decoder, scorecard, age_effect, encoder=No
     batch_size, device = len(num_timesteps), num_timesteps.device
     pyro.module('decoder', decoder)
     pyro.module('age_effect', age_effect)
-    age_offsets = age_effect(loans['term'], int(num_timesteps.max()))
+    months = torch.zeros_like(num_timesteps) if start is None else start['months']
+    age_offsets = age_effect(loans['term'], int((months + num_timesteps).max()))
     if scorecard.net:
         pyro.module('scorecard', scorecard)
 
@@ -142,11 +146,12 @@ def model(loans, x, outcomes=None, *, decoder, scorecard, age_effect, encoder=No
                 logits, age_offsets, **scaled(loans, outcomes, scaling_factor)))
             return None
 
-        portfolio = Portfolio(**loans, device=device, scaling_factor=scaling_factor)
+        portfolio = Portfolio(**loans, device=device, scaling_factor=scaling_factor, start=start)
         loan = torch.arange(batch_size, device=device)
         for t in range(1, portfolio.max_timesteps + 1):
             states = portfolio.current_hidden_states
-            next_logits = logits[loan, states] + (states == 1).unsqueeze(1) * age_offsets[:, t]
+            next_logits = logits[loan, states] + (states == 1).unsqueeze(1) * age_offsets[
+                loan, (months + t).clamp(max=age_offsets.shape[1] - 1)]
             portfolio.step(pyro.sample(f'h_{t}', dist.Categorical(logits=next_logits)))
     return portfolio
 

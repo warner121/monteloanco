@@ -8,7 +8,7 @@ class Template:
     Markov chain.
 
     States 0-7 encode loan performance buckets (prepaid, current, DPD-30, DPD-60,
-    DPD-90, DPD-120, DPD-150+, charged-off).
+    DPD-90, DPD-120, just charged off, charged off). State 6 always moves to 7.
 
     MASK
         Boolean (8, 8) tensor encoding structurally forbidden transitions -- e.g. a
@@ -29,7 +29,7 @@ class Template:
         [ False, False, False, False, False,  True,  True,  True ],
         [ False, False, False, False, False, False,  True,  True ],
         [ False, False, False, False, False, False, False,  True ],
-        [ False, False, False, False, False, False, False, False ],
+        [  True,  True,  True,  True,  True,  True,  True, False ],
         [  True,  True,  True,  True,  True,  True,  True, False ],
     ])
 
@@ -40,7 +40,7 @@ class Template:
         [0.020, 0.340, 0.00, 0.04, 0.60, 0.00, 0.00, 0.0],
         [0.015, 0.355, 0.00, 0.00, 0.03, 0.60, 0.00, 0.0],
         [0.010, 0.370, 0.00, 0.00, 0.00, 0.02, 0.60, 0.0],
-        [0.005, 0.385, 0.00, 0.00, 0.00, 0.00, 0.01, 0.6],
+        [0.000, 0.000, 0.00, 0.00, 0.00, 0.00, 0.00, 1.0],
         [0.000, 0.000, 0.00, 0.00, 0.00, 0.00, 0.00, 1.0],
     ])
 

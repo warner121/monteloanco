@@ -1,15 +1,18 @@
 """Does the trained model reproduce what the loans actually paid?"""
 import numpy as np
 import pandas as pd
+import pyro
 import pytest
 import torch
 
 from monteloanco import Template
-from monteloanco.data import loan_tensors, observed_outcomes
+from monteloanco.data import loan_tensors, observed_outcomes, origination_tensor
 from monteloanco.likelihood import last_payment_paths
+from monteloanco.model import model
 from monteloanco.portfolio import STATE_STATUS, STATUSES, Portfolio
 from monteloanco.scoring import default_probability, loan_embeddings
-from monteloanco.simulation import event_rates_by_age, simulate_matrix, simulated_profit
+from monteloanco.simulation import event_rates_by_age, project, simulate_matrix, simulated_profit
+from monteloanco.training import trained_features, trained_networks
 from monteloanco.transitions import AgeEffectNet
 
 OUTCOMES = ['total_pre_chargeoff', 'last_pymnt_amnt']
@@ -68,9 +71,57 @@ def test_charge_offs_by_risk_band(predicted):
 @pytest.mark.parametrize('status', ['Paid off', 'Charged off'])
 def test_rates_by_age(predicted, status):
     """Monthly payoff and charge-off rates at each range of loan ages, to within 25%."""
-    rates = event_rates_by_age(predicted.loans, predicted.outcomes, STATUSES.index(status))
+    rates = event_rates_by_age(predicted.loans, predicted.outcomes, STATUSES.index(status),
+                               ages=((1, 3), (4, 6), (7, 9)))
     print(f'\n{status}, monthly rate by age\n{rates.round(4).to_string()}')
     assert (rates.simulated / rates.actual - 1).abs().max() < 0.25, rates.round(4).to_dict('list')
+
+
+def test_projection_from_part_way(trained, all_loans):
+    """
+    Take 36-month loans issued since 2015 that have reached term, and project them from month 12 as if
+    up to date then, knowing nothing later. Both sides count only loans that paid again after
+    month 12, as the real loans' status at month 12 is not known. No holdout loan is old
+    enough, so these were trained on, but the model has nothing specific to any one loan.
+    """
+    loans = all_loans[(all_loans.issue_d >= '2015-01-01') & (all_loans.term_numeric == 36) & (all_loans.n_report_d == 36)]
+    age, n_sims = 12, 10
+    inputs = loan_tensors(loans, n_sims=n_sims)
+    rate, growth = inputs['int_rate'] / 1200, (1 + inputs['int_rate'] / 1200) ** age
+    balances = inputs['loan_amnt'] * growth - inputs['installments'] * (growth - 1) / rate
+    inputs['num_timesteps'] = inputs['num_timesteps'] - age
+    months = torch.full_like(inputs['term'], age)
+    pyro.set_rng_seed(1)
+    with torch.no_grad():
+        portfolio = model(inputs, origination_tensor(loans, trained_features(), n_sims=n_sims), **trained_networks(),
+                          start={'months': months, 'states': torch.ones_like(months), 'balances': balances})
+    paid_again = (portfolio.get_last_payment_month() > 0).numpy()
+    total = portfolio.get_total_pre_chargeoff().numpy() * portfolio.scaling_factor
+
+    observed = observed_outcomes(loans)
+    kept = observed.last_pymnt_month > age
+    actual = (observed.total_pre_chargeoff - age * loans.installment)[kept] / loans.installment[kept]
+    simulated = total[paid_again] / inputs['installments'].numpy()[paid_again]
+    charged_off = (portfolio.get_status().numpy()[paid_again] == 4).mean(), (observed.status[kept] == 4).mean()
+    print(f'\nprojected from month 12: installments paid after, simulated {simulated.mean():.2f}, actual '
+          f'{actual.mean():.2f}; charged off, simulated {charged_off[0]:.3f}, actual {charged_off[1]:.3f}; {kept.sum()} loans')
+    assert simulated.mean() == pytest.approx(actual.mean(), rel=0.05)
+    assert charged_off[0] == pytest.approx(charged_off[1], abs=0.03)
+
+
+def test_projection_to_maturity(trained):
+    """
+    Projections start from the known balance, close nearly every loan by the end, and leave
+    closed loans alone.
+    """
+    loans = trained.loans.sample(2_000, random_state=0)
+    pyro.set_rng_seed(1)
+    portfolio = project(loans, n_sims=5)
+    closed = np.tile(loans.loan_status.str.contains('Paid|Charged').values, 5)
+    dollars = portfolio.scaling_factor
+    np.testing.assert_allclose(portfolio.balances_history[0] * dollars, np.tile(loans.out_prncp, 5), rtol=1e-4)
+    assert (portfolio.get_total_pre_chargeoff().numpy()[closed] == 0).all()
+    assert np.isin(portfolio.get_status().numpy()[~closed], [0, 4]).mean() > 0.98
 
 
 def test_reconstruction_ends_as_known(reconstructed):

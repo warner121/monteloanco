@@ -1,8 +1,9 @@
 import torch
 
-# What is reported about a loan, and the status each of the 8 states stands for
+# What is reported about a loan, and the status each of the 8 states stands for. Lending Club
+# charges loans off after 5 months without a payment, so state 6 already counts as charged off.
 STATUSES = ['Paid off', 'Current', 'Late up to 30 days', 'Late over 30 days', 'Charged off']
-STATE_STATUS = torch.tensor([0, 1, 2, 3, 3, 3, 3, 4])
+STATE_STATUS = torch.tensor([0, 1, 2, 3, 3, 3, 4, 4])
 
 
 def payment_made(old_states, new_states, owed, installments):
@@ -41,7 +42,8 @@ class Portfolio:
     """
 
     def __init__(self, loan_amnt, installments, int_rate,
-                 num_timesteps=60, term=None, device='cuda:0', scaling_factor=1_000_000):
+                 num_timesteps=60, term=None, device='cuda:0', scaling_factor=1_000_000, start=None):
+        """Loans start up to date and owing `loan_amnt`, or part-way through from `start` (see `model`)."""
         self.batch_size = len(loan_amnt)
         self.loan_amnt = loan_amnt / scaling_factor
         self.installments = installments / scaling_factor
@@ -60,10 +62,15 @@ class Portfolio:
 
         self.max_timesteps = self.num_timesteps.max().item()
 
-        self.current_balances = self.loan_amnt.clone()
+        self.current_balances = self.loan_amnt.clone() if start is None else start['balances'] / scaling_factor
         self.current_interest_owed = torch.zeros(self.batch_size, device=device)
         # Latent delinquency states: initialised to state 1 (current) for all loans.
-        self.current_hidden_states = torch.ones(self.batch_size, dtype=torch.int32, device=device)
+        self.current_hidden_states = torch.ones(self.batch_size, dtype=torch.long, device=device)
+        if start is not None:
+            self.current_hidden_states = start['states'].clone()
+            # late loans owe interest for each payment missed
+            missed = (start['states'] - 1).clamp(min=0) * (start['states'] < 7)
+            self.current_interest_owed = self.current_balances * int_rate / 1200 * missed
 
         self.balances_history = [self.current_balances.clone()]
         self.interest_paid_history = [torch.zeros(self.batch_size, device=device)]

@@ -8,7 +8,7 @@ from sklearn.metrics import r2_score, root_mean_squared_error
 from .data import loan_tensors, observed_outcomes, origination_tensor, outcome_tensors
 from .likelihood import sample_known_path
 from .model import guide, model, observation_std, scaled
-from .portfolio import STATUSES, Portfolio
+from .portfolio import STATE_STATUS, STATUSES, Portfolio
 from .training import trained_features, trained_networks
 from .transitions import Template, construct_transition_logits
 
@@ -38,6 +38,43 @@ def reconstruct(loans, n_sims=1, device='cpu'):
     for states in sample_known_path(logits, age_offsets, **scaled(inputs, outcomes)):
         portfolio.step(states)
     return portfolio
+
+
+def to_maturity(loans, extra_months=12):
+    """
+    The same loans, to be simulated from issue to the end of their term, and `extra_months`
+    more for late loans to finish.
+    """
+    return loans.assign(n_report_d=loans.term_numeric + extra_months)
+
+
+@torch.no_grad()
+def project(loans, n_sims=1, device='cpu', extra_months=12):
+    """
+    Simulate existing loans on from the snapshot to the end of their term, and `extra_months`
+    more for late loans to finish. Returns the Portfolio of months after the snapshot only.
+
+    Each loan starts from its known status and outstanding principal, with its embedding
+    drawn from the guide. The status "late over 30 days" covers several states, so the
+    state is drawn from histories that fit the loan's outcomes. Closed loans pay nothing.
+    """
+    inputs, outcomes = loan_tensors(loans, device, n_sims), outcome_tensors(loans, device, n_sims)
+    x, networks = origination_tensor(loans, trained_features(), device, n_sims), trained_networks()
+    embeddings = guide(inputs, x, outcomes, **networks)
+    logits = construct_transition_logits(networks['decoder'](embeddings))
+    months = inputs['num_timesteps']
+    age_offsets = networks['age_effect'](inputs['term'], int(months.max()))
+    states = sample_known_path(logits, age_offsets, **scaled(inputs, outcomes))[
+        months - 1, torch.arange(len(months), device=device)]
+    # where a sampled state disagrees with the known status, use the status
+    known = torch.tensor([0, 1, 2, 3, 7], device=device)[outcomes['status']]
+    states = torch.where(STATE_STATUS.to(device)[states] == outcomes['status'], states, known)
+
+    balances = torch.tensor(loans.out_prncp.values).repeat(n_sims).to(device)
+    start = {'months': months, 'states': states, 'balances': balances * ((states > 0) & (states < 7))}
+    inputs['num_timesteps'] = (inputs['term'] + extra_months - months).clamp(min=1)
+    conditioned = pyro.condition(model, data={'z': embeddings})
+    return conditioned(inputs, x, start=start, **networks)
 
 
 @torch.no_grad()

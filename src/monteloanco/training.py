@@ -5,7 +5,7 @@ import pyro
 import torch
 from tqdm.auto import tqdm
 
-from .data import FEATURES, loan_tensors, origination_tensor, outcome_tensors
+from .data import DEFAULT_FEATURES, loan_tensors, origination_tensor, outcome_tensors
 from .model import OutcomeEncoderNet, ScorecardNet, guide, model
 from .transitions import AgeEffectNet, EmbeddingDecoderNet
 
@@ -22,7 +22,7 @@ def build_networks(n_features, embedding_size, device='cpu'):
     }
 
 
-def train(loans, num_iterations, features=tuple(FEATURES), lr=0.03, batch_size=10_000, embedding_size=3,
+def train(loans, num_iterations, features=DEFAULT_FEATURES, lr=0.03, batch_size=10_000, embedding_size=3,
           device='cpu', seed=None, progress=True):
     """
     Fit the model with SVI on random batches of loans, replacing anything in the pyro
