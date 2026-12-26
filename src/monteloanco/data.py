@@ -6,6 +6,7 @@ import torch
 LOAN_COLUMNS = [
     'id', 'loan_amnt', 'int_rate', 'installment', 'n_report_d', 'total_pre_chargeoff', 'last_pymnt_amnt',
     'last_pymnt_month', 'loan_status', 'issue_d', 'term_numeric', 'grade', 'sub_grade', 'out_prncp',
+    'unpaid_principal', 'net_recoveries',
 ]
 
 def sub_grade_number(loans):
@@ -74,6 +75,9 @@ def prepare_snapshot(df):
     df.n_report_d -= not_posted.astype(int)
 
     df['total_pre_chargeoff'] = df.total_pymnt - df.recoveries
+    # for charged-off loans, what was lost, and what has been collected since, after fees
+    df['unpaid_principal'] = df.loan_amnt - df.total_rec_prncp
+    df['net_recoveries'] = df.recoveries - df.collection_recovery_fee
     return df
 
 
