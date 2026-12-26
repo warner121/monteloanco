@@ -17,10 +17,12 @@ sampling the path:
 One approximation: interest on what is owed assumes any missed payments are the most
 recent ones, so extra interest from earlier, cured arrears is left out.
 """
+import math
+
 import torch
 import torch.distributions as dist
 
-from .portfolio import STATE_STATUS, STATUSES, payment_made
+from .portfolio import MIN_LUMP_SHARE, STATE_STATUS, STATUSES, payment_made
 
 STATUS_MISMATCH = 0.01  # chance that an open or charged-off loan's status differs from its state's
 
@@ -121,6 +123,78 @@ def log_roll_from_start(rolls, num_timesteps):
     return rolls.gather(1, (1 + num_timesteps).clamp(max=7).unsqueeze(1)).squeeze(1)
 
 
+def lump_sum_paths(logits, age_offsets, lump_sums, loan_amnt, installments, int_rate, num_timesteps,
+                   total_pre_chargeoff, last_pymnt_amnt, last_pymnt_month, status, amount_std):
+    """
+    Log probability of each loan's outcomes together with a lump sum paid in each month s,
+    and the share of the balance it must have been: both (n_loans, n_months, 4). Assumes the
+    loan was up to date before its last payment, month m. The four cases are:
+
+      0. s < m, and the rest was then paid off early
+      1. s < m, and normal installments finished the loan early
+      2. s < m, and the loan was still open after month m
+      3. s = m, and the loan was still open after it
+
+    The observed amounts give the share directly, so it needs no sampling or grid: its
+    density replaces that of one observed amount, whose noise is small beside its spread.
+    """
+    n, device = len(logits), logits.device
+    loan = torch.arange(n, device=device)
+    m = last_pymnt_month.clamp(min=1)
+    s = torch.arange(1, int(m.max()) + 1, device=device).unsqueeze(0)
+    installment, rate = installments.float().unsqueeze(1), int_rate.float().unsqueeze(1) / 1200
+    total, last = total_pre_chargeoff.float().unsqueeze(1), last_pymnt_amnt.float().unsqueeze(1)
+    std, last_month = amount_std.unsqueeze(1), last_pymnt_month.unsqueeze(1)
+
+    def scheduled_balance(month):
+        growth = torch.expm1(month * torch.log1p(rate))
+        return (loan_amnt.float().unsqueeze(1) * (1 + growth) - installment * growth / rate).clamp(min=0.01 * installment)
+
+    balance = scheduled_balance(s)
+    grown = balance * torch.exp((last_month - s) * torch.log1p(rate))  # its value by month m
+    owed = scheduled_balance(m.unsqueeze(1) - 1) * (1 + rate)
+
+    share_if_settled = (owed - last) / grown
+    share_if_open = (total - last_month * installment) / balance
+    share_if_last = (last - installment) / balance
+    shares = torch.stack([share_if_settled, share_if_settled, share_if_open, share_if_last], 2)
+
+    # chances of the states around and after the last payment
+    log_current = current_log_probs(logits, age_offsets)
+    log_probs = torch.log_softmax(logits, -1)
+    before = state_distributions(log_probs.exp(), log_current.exp(), int(m.max()) - 1)[loan, m - 1, 1]
+    log_before = before.clamp(min=1e-30).log().unsqueeze(1)
+    log_move = log_current[loan, m]
+    months_after = num_timesteps - last_pymnt_month
+    rolls = torch.cat([torch.zeros(n, 1, device=device), log_current[
+        loan, (last_pymnt_month + 1).clamp(max=log_current.shape[1] - 1), 2:3], torch.stack(
+        [log_probs[:, i, i + 1] for i in range(2, 7)], 1)], 1).cumsum(1)
+    log_roll = rolls.gather(1, months_after.clamp(0, 6).unsqueeze(1))
+    log_status = status_log_probs(device)
+    log_open = log_before + log_move[:, 1:2] + log_roll + log_status[(1 + months_after).clamp(max=7), status].unsqueeze(1)
+    log_settled = log_before + log_status[0, status].unsqueeze(1)
+
+    paid_if_settled = (last_month - 1) * installment + share_if_settled * balance + last
+    log_total = dist.Normal(paid_if_settled, std).log_prob(total) - grown.log()
+    still_open = scheduled_balance(last_month) - share_if_open * grown > 0.01 * installment
+    log_joint = torch.stack([
+        log_settled + log_move[:, 0:1] + log_total,
+        log_settled + log_move[:, 1:2] + log_total,
+        log_open + dist.Normal(installment, std).log_prob(last) - balance.log(),
+        log_open + dist.Normal(last_month * installment + last - installment, std).log_prob(total) - balance.log(),
+    ], 2)
+    earlier = s < last_month
+    possible = torch.stack([
+        earlier, earlier & (last <= 1.01 * installment), earlier & still_open, s == last_month], 2)
+
+    unit = (shares - MIN_LUMP_SHARE) / (1 - MIN_LUMP_SHARE)
+    possible = possible & (unit > 0) & (unit < 1)
+    log_share = lump_sums.share().log_prob(unit.clamp(1e-4, 1 - 1e-4)) - math.log(1 - MIN_LUMP_SHARE)
+    log_when = torch.nn.functional.logsigmoid(lump_sums.logit_rate) \
+        + (s - 1).unsqueeze(2) * torch.nn.functional.logsigmoid(-lump_sums.logit_rate)
+    return (log_joint + log_share + log_when).masked_fill(~possible, float('-inf')), shares
+
+
 def outcome_log_joint(logits, age_offsets, loan_amnt, installments, int_rate, num_timesteps,
                       total_pre_chargeoff, last_pymnt_amnt, last_pymnt_month, status, amount_std, term=None):
     """
@@ -139,25 +213,45 @@ def outcome_log_joint(logits, age_offsets, loan_amnt, installments, int_rate, nu
     return log_joint, final
 
 
-def outcome_log_prob(logits, age_offsets, **loans_and_outcomes):
+def joint_with_lump_sums(logits, age_offsets, lump_sums, term=None, **loans_and_outcomes):
+    """
+    `outcome_log_joint` for paths without a lump sum, then `lump_sum_paths`, flattened and
+    joined to (n_loans, 64 + 4 * n_months). Also the final states and the lump sum shares.
+    """
+    without, final = outcome_log_joint(logits, age_offsets, **loans_and_outcomes)
+    log_none = loans_and_outcomes['last_pymnt_month'] * torch.nn.functional.logsigmoid(-lump_sums.logit_rate)
+    with_lump, shares = lump_sum_paths(logits, age_offsets, lump_sums, **loans_and_outcomes)
+    return torch.cat([without.flatten(1) + log_none.unsqueeze(1), with_lump.flatten(1)], 1), final, shares
+
+
+def outcome_log_prob(logits, age_offsets, lump_sums, **loans_and_outcomes):
     """Log probability of each loan's four outcomes given its transition logits: (n_loans,)."""
-    return outcome_log_joint(logits, age_offsets, **loans_and_outcomes)[0].flatten(1).logsumexp(1)
+    return joint_with_lump_sums(logits, age_offsets, lump_sums, **loans_and_outcomes)[0].logsumexp(1)
 
 
-def sample_known_path(logits, age_offsets, **loans_and_outcomes):
+def sample_known_path(logits, age_offsets, lump_sums, **loans_and_outcomes):
     """
     Sample each loan's states in months 1 to T from every path that ends in its known
-    outcomes, (T, n_loans), where T is the longest of `num_timesteps`.
+    outcomes, (T, n_loans), where T is the longest of `num_timesteps`. Also returns the month
+    of each loan's lump sum, or 0 if it paid none, and the share of its balance.
 
     The states around the last payment are drawn first, then earlier months backwards
     from there. Later months are fixed: settled, or one state worse each month.
     """
     n, device = len(logits), logits.device
-    log_joint, final = outcome_log_joint(logits, age_offsets, **loans_and_outcomes)
-    pair = dist.Categorical(logits=log_joint.flatten(1)).sample()
-    old, new = pair // 8, pair % 8
+    log_joint, final, shares = joint_with_lump_sums(logits, age_offsets, lump_sums, **loans_and_outcomes)
+    cell = dist.Categorical(logits=log_joint).sample()
     loan = torch.arange(n, device=device)
-    settled = final[loan, old, new] == 0
+    old, new = cell // 8, cell % 8
+    settled = final[loan, old.clamp(max=7), new] == 0
+
+    has_lump = cell >= 64
+    lump_cell = (cell - 64).clamp(min=0)
+    case, lump_month = lump_cell % 4, torch.where(has_lump, lump_cell // 4 + 1, 0)
+    lump_share = torch.where(has_lump, shares.flatten(1)[loan, lump_cell], 0.)
+    old = torch.where(has_lump, 1, old)
+    new = torch.where(has_lump, (case > 0).long(), new)
+    settled = torch.where(has_lump, case <= 1, settled)
     month = loans_and_outcomes['last_pymnt_month']
 
     probs, current_probs = torch.softmax(logits, -1), current_log_probs(logits, age_offsets).exp()
@@ -174,4 +268,4 @@ def sample_known_path(logits, age_offsets, **loans_and_outcomes):
             weights = forward[earlier, t] * move
             state[earlier] = dist.Categorical(probs=weights).sample()
         path[t] = state
-    return path[1:]
+    return path[1:], (lump_month, lump_share)

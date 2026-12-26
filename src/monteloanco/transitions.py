@@ -104,6 +104,22 @@ class AgeEffectNet(nn.Module):
         return offsets
 
 
+class LumpSumNet(nn.Module):
+    """
+    Lump sums paid ahead of schedule: the monthly chance of one, and the distribution of the
+    share of the balance it repays. Shared by all loans, and each loan pays at most one.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.logit_rate = nn.Parameter(torch.tensor(-5.))
+        self.log_shape = nn.Parameter(torch.zeros(2))
+
+    def share(self):
+        """Distribution of the share repaid, before scaling to run from MIN_LUMP_SHARE to 1."""
+        return torch.distributions.Beta(*self.log_shape.exp())
+
+
 # The hand-set matrix every offset is added to. It is never trained: the decoder's bias
 # learns how the portfolio's average differs from it.
 Template.DEMO_LOGITS = Template.probs_to_logits(Template.DEMO_PROBS)

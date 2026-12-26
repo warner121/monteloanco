@@ -33,9 +33,10 @@ def reconstruct(loans, n_sims=1, device='cpu'):
     inputs, outcomes = loan_tensors(loans, device, n_sims), outcome_tensors(loans, device, n_sims)
     x, networks = origination_tensor(loans, trained_features(), device, n_sims), trained_networks()
     logits = construct_transition_logits(networks['decoder'](guide(inputs, x, outcomes, **networks)))
-    portfolio = Portfolio(**inputs, device=device)
     age_offsets = networks['age_effect'](inputs['term'], int(inputs['num_timesteps'].max()))
-    for states in sample_known_path(logits, age_offsets, **scaled(inputs, outcomes)):
+    path, lump_sums = sample_known_path(logits, age_offsets, networks['lump_sums'], **scaled(inputs, outcomes))
+    portfolio = Portfolio(**inputs, device=device, lump_sums=lump_sums)
+    for states in path:
         portfolio.step(states)
     return portfolio
 
@@ -64,7 +65,8 @@ def project(loans, n_sims=1, device='cpu', extra_months=12):
     logits = construct_transition_logits(networks['decoder'](embeddings))
     months = inputs['num_timesteps']
     age_offsets = networks['age_effect'](inputs['term'], int(months.max()))
-    states = sample_known_path(logits, age_offsets, **scaled(inputs, outcomes))[
+    path, _ = sample_known_path(logits, age_offsets, networks['lump_sums'], **scaled(inputs, outcomes))
+    states = path[
         months - 1, torch.arange(len(months), device=device)]
     # where a sampled state disagrees with the known status, use the status
     known = torch.tensor([0, 1, 2, 3, 7], device=device)[outcomes['status']]

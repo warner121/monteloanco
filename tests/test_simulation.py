@@ -7,12 +7,12 @@ import torch
 
 from monteloanco import Template
 from monteloanco.data import loan_tensors, observed_outcomes, origination_tensor
-from monteloanco.likelihood import last_payment_paths
-from monteloanco.model import model
+from monteloanco.likelihood import last_payment_paths, outcome_log_prob
+from monteloanco.model import model, observation_std, scaled
 from monteloanco.portfolio import STATE_STATUS, STATUSES, Portfolio
 from monteloanco.scoring import default_probability, loan_embeddings
 from monteloanco.simulation import event_rates_by_age, project, simulate_matrix, simulated_profit
-from monteloanco.training import trained_features, trained_networks
+from monteloanco.training import build_networks, trained_features, trained_networks
 from monteloanco.transitions import AgeEffectNet
 
 OUTCOMES = ['total_pre_chargeoff', 'last_pymnt_amnt']
@@ -210,3 +210,32 @@ def test_likelihood_matches_simulation():
     assert (path * total).sum().item() == pytest.approx(
         portfolio.get_total_pre_chargeoff().mean().item() * dollars, rel=0.01)
     assert (path * last).sum().item() == pytest.approx(portfolio.get_last_payment().mean().item() * dollars, rel=0.02)
+
+
+def test_likelihood_recognises_lump_sums(sample):
+    """Loans simulated with a known chance of a lump sum should fit that chance better than others."""
+    torch.manual_seed(0)
+    pyro.set_rng_seed(0)
+    nets = build_networks(0, 3)
+    for parameter in nets['decoder'].parameters():
+        parameter.data.zero_()
+    loans, x = loan_tensors(sample, n_sims=3), origination_tensor(sample, (), n_sims=3)
+    with torch.no_grad():
+        nets['lump_sums'].logit_rate.fill_(-4.)
+        portfolio = model(loans, x, **nets)
+        noise = observation_std(loans['num_timesteps'])
+        dollars = portfolio.scaling_factor
+        outcomes = {
+            'total_pre_chargeoff': portfolio.get_total_pre_chargeoff() * dollars + noise * torch.randn(len(noise)),
+            'last_pymnt_amnt': portfolio.get_last_payment() * dollars + noise * torch.randn(len(noise)),
+            'last_pymnt_month': portfolio.get_last_payment_month(),
+            'status': portfolio.get_status(),
+        }
+        logits = Template.DEMO_LOGITS.expand(len(noise), 8, 8)
+        age_offsets = nets['age_effect'](loans['term'], int(loans['num_timesteps'].max()))
+        fit = {}
+        for logit_rate in (-5., -4., -3.):
+            nets['lump_sums'].logit_rate.fill_(logit_rate)
+            fit[logit_rate] = outcome_log_prob(
+                logits, age_offsets, nets['lump_sums'], **scaled(loans, outcomes)).mean().item()
+    assert max(fit, key=fit.get) == -4., fit

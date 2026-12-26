@@ -20,10 +20,8 @@ ROOT = Path(__file__).parents[1]
 # Checks the current model is known to fail on the fast run. These are targets: they
 # are strict, so once the model passes one the suite fails until it is removed here.
 KNOWN_FAILURES = {
-    'test_portfolio_total[small-last_pymnt_amnt-0.1]': 'last payments are about 11% too high on young loans',
     'test_loan_error_beats_prior[small-last_pymnt_month]': 'only 3% better on young loans',
     'test_rates_by_age[small-Charged off]': 'charge-offs in the first months are about half the actual rate',
-    'test_reconstruction_ends_as_known[small]': 'totals are 2% low, as borrowers paying ahead of schedule are not modelled',
 }
 
 

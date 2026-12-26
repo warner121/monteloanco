@@ -4,7 +4,7 @@ import torch
 import torch.nn as nn
 
 from .likelihood import outcome_log_prob
-from .portfolio import STATUSES, Portfolio
+from .portfolio import MIN_LUMP_SHARE, STATUSES, Portfolio
 from .transitions import construct_transition_logits
 
 
@@ -34,18 +34,24 @@ from .transitions import construct_transition_logits
 #     age_t is shared by all loans. It applies only to loans that are up to date, and
 #     changes their chances of paying off and of falling into arrears with loan age.
 #
-# Level 4 -- observations, four per loan:
+# Level 4 -- lump sums, at most one per loan, paid only if up to date that month:
+#
+#   month_i  ~  Geometric(rate),   share of balance_i  ~  Beta, scaled to 2%-100%
+#
+#     Normal installments then carry on, so the loan finishes early.
+#
+# Level 5 -- observations, four per loan:
 #
 #   last_pymnt_month_i     =   last month with a payment in {h_{i,t}}
 #   status_i               ~   status of the final state, wrong 1% of the time
 #   total_pre_chargeoff_i  ~   Normal( total_i,  sigma_obs_i )
 #   last_pymnt_amnt_i      ~   Normal( last_i,   sigma_obs_i )
 #
-#     total_i and last_i are the payments implied by {h_{i,t}}, and
+#     total_i and last_i are the payments implied by {h_{i,t}} and the lump sum, and
 #     sigma_obs_i = (100 / scaling_factor) * sqrt(T_i) scales noise with history.
 #
-# Given outcomes (training), Level 3 is summed out exactly in likelihood.py, so no states
-# are sampled. Without them (prediction), states are sampled and run through the Portfolio.
+# Given outcomes (training), Levels 3 and 4 are summed out in likelihood.py, so no
+# states are sampled. Without them (prediction), states are sampled and run through the Portfolio.
 #
 # The guide is q(z_i | x_i, outcomes_i): one network, shared by all loans, that reads a
 # loan's outcomes and moves its embedding away from f(x_i). A loan with little history says little about z_i, so stays near the prior.
@@ -54,9 +60,12 @@ from .transitions import construct_transition_logits
 # guide describes loans whose outcomes are, so it must never be scored as a prediction.
 
 
+OBSERVATION_STD = 100.  # dollars, for a loan observed for one month
+
+
 def observation_std(num_timesteps, scaling_factor=1):
     """Noise assumed around both observed amounts, in dollars / scaling_factor."""
-    return (100. / scaling_factor) * torch.sqrt(num_timesteps.float())
+    return (OBSERVATION_STD / scaling_factor) * torch.sqrt(num_timesteps.float())
 
 
 class ScorecardNet(nn.Module):
@@ -116,7 +125,11 @@ class OutcomeEncoderNet(nn.Module):
         return shift, nn.functional.softplus(raw_std + 0.5) + 1e-3
 
 
-def model(loans, x, outcomes=None, *, decoder, scorecard, age_effect, encoder=None, n_total=None,
+def lump_sum_share(lump_sums):
+    return dist.Beta(*lump_sums.log_shape.exp())
+
+
+def model(loans, x, outcomes=None, *, decoder, scorecard, age_effect, lump_sums, encoder=None, n_total=None,
           scaling_factor=1_000_000, start=None):
     """
     Generative model for a batch of loans, as set out above. `loans`, `x` and
@@ -132,6 +145,7 @@ def model(loans, x, outcomes=None, *, decoder, scorecard, age_effect, encoder=No
     batch_size, device = len(num_timesteps), num_timesteps.device
     pyro.module('decoder', decoder)
     pyro.module('age_effect', age_effect)
+    pyro.module('lump_sums', lump_sums)
     months = torch.zeros_like(num_timesteps) if start is None else start['months']
     age_offsets = age_effect(loans['term'], int((months + num_timesteps).max()))
     if scorecard.net:
@@ -143,10 +157,13 @@ def model(loans, x, outcomes=None, *, decoder, scorecard, age_effect, encoder=No
 
         if outcomes is not None:
             pyro.factor('outcomes', outcome_log_prob(
-                logits, age_offsets, **scaled(loans, outcomes, scaling_factor)))
+                logits, age_offsets, lump_sums, **scaled(loans, outcomes, scaling_factor)))
             return None
 
-        portfolio = Portfolio(**loans, device=device, scaling_factor=scaling_factor, start=start)
+        lump_month = 1 + pyro.sample('lump_month', dist.Geometric(logits=lump_sums.logit_rate))
+        unit = pyro.sample('lump_share', lump_sum_share(lump_sums))
+        portfolio = Portfolio(**loans, device=device, scaling_factor=scaling_factor, start=start,
+                              lump_sums=(lump_month, MIN_LUMP_SHARE + (1 - MIN_LUMP_SHARE) * unit))
         loan = torch.arange(batch_size, device=device)
         for t in range(1, portfolio.max_timesteps + 1):
             states = portfolio.current_hidden_states
@@ -156,7 +173,7 @@ def model(loans, x, outcomes=None, *, decoder, scorecard, age_effect, encoder=No
     return portfolio
 
 
-def guide(loans, x, outcomes, *, encoder, scorecard, decoder=None, age_effect=None, n_total=None, scaling_factor=1_000_000):
+def guide(loans, x, outcomes, *, encoder, scorecard, decoder=None, age_effect=None, lump_sums=None, n_total=None, scaling_factor=1_000_000):
     """Approximate posterior of each loan's embedding given its data and outcomes. Returns a sample of it."""
     batch_size, device = len(loans['num_timesteps']), loans['num_timesteps'].device
     pyro.module('encoder', encoder)

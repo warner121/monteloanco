@@ -7,7 +7,7 @@ from tqdm.auto import tqdm
 
 from .data import DEFAULT_FEATURES, loan_tensors, origination_tensor, outcome_tensors
 from .model import OutcomeEncoderNet, ScorecardNet, guide, model
-from .transitions import AgeEffectNet, EmbeddingDecoderNet
+from .transitions import AgeEffectNet, EmbeddingDecoderNet, LumpSumNet
 
 # Names of the FEATURES the parameters in the pyro param store were trained on
 _trained = {'features': None}
@@ -18,11 +18,12 @@ def build_networks(n_features, embedding_size, device='cpu'):
         'decoder': EmbeddingDecoderNet(embedding_size).to(device),
         'scorecard': ScorecardNet(n_features, embedding_size).to(device),
         'age_effect': AgeEffectNet().to(device),
+        'lump_sums': LumpSumNet().to(device),
         'encoder': OutcomeEncoderNet(n_features, embedding_size).to(device),
     }
 
 
-def train(loans, num_iterations, features=DEFAULT_FEATURES, lr=0.03, batch_size=10_000, embedding_size=3,
+def train(loans, num_iterations, features=DEFAULT_FEATURES, lr=0.03, batch_size=5_000, embedding_size=3,
           device='cpu', seed=None, progress=True):
     """
     Fit the model with SVI on random batches of loans, replacing anything in the pyro
@@ -64,7 +65,7 @@ def trained_features():
 
 
 def trained_networks():
-    """The trained decoder, scorecard, age effect and encoder, as arguments for the model and guide."""
+    """The trained decoder, scorecard, age effect, lump sums and encoder, as arguments for the model and guide."""
     features, params = trained_features(), pyro.get_param_store()
     weight = params['decoder$$$linear.weight']
     with torch.random.fork_rng(devices=[]):  # initial weights are overwritten, so don't use up random numbers

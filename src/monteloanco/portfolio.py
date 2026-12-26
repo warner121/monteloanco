@@ -6,17 +6,22 @@ STATUSES = ['Paid off', 'Current', 'Late up to 30 days', 'Late over 30 days', 'C
 STATE_STATUS = torch.tensor([0, 1, 2, 3, 3, 3, 4, 4])
 
 
-def payment_made(old_states, new_states, owed, installments):
+# Smallest share of the balance that counts as a lump sum
+MIN_LUMP_SHARE = 0.02
+
+
+def payment_made(old_states, new_states, owed, installments, clear_below=0.5):
     """
     Payment implied by moving between two states, and whether it settles the loan.
 
     Staying put pays one installment, and each state recovered pays one more. Payments
-    never exceed what is owed. A payment that would leave less than half an installment
-    owing (from rounding, or interest on arrears) clears it, so loans finish at term.
+    never exceed what is owed. A payment that would leave less than `clear_below` of an
+    installment owing (from rounding, or interest on arrears) clears it, so loans finish at
+    term. After a lump sum the final installment can be any size, so it is set near 0.
     """
     payment = torch.where(new_states < 7, (old_states - new_states + 1).clamp(min=0) * installments, 0.)
     prepaid = new_states == 0
-    settled = prepaid | ((payment > 0) & (owed - payment < 0.5 * installments))
+    settled = prepaid | ((payment > 0) & (owed - payment < clear_below * installments))
     return torch.where(settled, owed, payment), settled
 
 
@@ -42,8 +47,14 @@ class Portfolio:
     """
 
     def __init__(self, loan_amnt, installments, int_rate,
-                 num_timesteps=60, term=None, device='cuda:0', scaling_factor=1_000_000, start=None):
-        """Loans start up to date and owing `loan_amnt`, or part-way through from `start` (see `model`)."""
+                 num_timesteps=60, term=None, device='cuda:0', scaling_factor=1_000_000, start=None, lump_sums=None):
+        """Loans start up to date and owing `loan_amnt`, or part-way through from `start` (see `model`).
+
+        `lump_sums` is the month (of this simulation) in which each loan pays a lump sum on top
+        of its installment, if up to date then, and the share of its balance paid.
+        """
+        self.lump_sums = lump_sums
+        self.clear_below = torch.full((len(loan_amnt),), 0.5, device=device)
         self.batch_size = len(loan_amnt)
         self.loan_amnt = loan_amnt / scaling_factor
         self.installments = installments / scaling_factor
@@ -99,8 +110,15 @@ class Portfolio:
         self.accrue_interest()
         payment, settled = payment_made(
             self.current_hidden_states, new_hidden_states,
-            self.current_balances + self.current_interest_owed, self.installments,
+            self.current_balances + self.current_interest_owed, self.installments, self.clear_below,
         )
+        if self.lump_sums is not None:
+            month, share = self.lump_sums
+            pays = (month == len(self.payments_history)) & ~settled \
+                & (self.current_hidden_states == 1) & (new_hidden_states == 1)
+            owed = self.current_balances + self.current_interest_owed - payment
+            payment = payment + pays * share * owed
+            self.clear_below = torch.where(pays, 0.01, self.clear_below)
         new_hidden_states = torch.where(settled, 0, new_hidden_states)
         interest_paid, principal_paid, new_balance = self.apply_payment(payment)
         # clear settled loans exactly, so rounding cannot leave a residue to be paid later
