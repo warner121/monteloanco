@@ -1,9 +1,11 @@
 import torch
 
-# What is reported about a loan, and the status each of the 8 states stands for. Lending Club
-# charges loans off after 5 months without a payment, so state 6 already counts as charged off.
+# What is reported about a loan, and the status each of the 7 states stands for. Lending Club
+# charges loans off after 5 months without a payment, which is state 6.
 STATUSES = ['Paid off', 'Current', 'Late up to 30 days', 'Late over 30 days', 'Charged off']
-STATE_STATUS = torch.tensor([0, 1, 2, 3, 3, 3, 4, 4])
+STATE_STATUS = torch.tensor([0, 1, 2, 3, 3, 3, 4])
+N_STATES = len(STATE_STATUS)
+CHARGED_OFF = N_STATES - 1  # loans stay in this state, and pay nothing more
 
 
 # Smallest share of the balance that counts as a lump sum
@@ -19,7 +21,7 @@ def payment_made(old_states, new_states, owed, installments, clear_below=0.5):
     installment owing (from rounding, or interest on arrears) clears it, so loans finish at
     term. After a lump sum the final installment can be any size, so it is set near 0.
     """
-    payment = torch.where(new_states < 7, (old_states - new_states + 1).clamp(min=0) * installments, 0.)
+    payment = torch.where(new_states < CHARGED_OFF, (old_states - new_states + 1).clamp(min=0) * installments, 0.)
     prepaid = new_states == 0
     settled = prepaid | ((payment > 0) & (owed - payment < clear_below * installments))
     return torch.where(settled, owed, payment), settled
@@ -82,7 +84,7 @@ class Portfolio:
             if 'paid_lump' in start:
                 self.clear_below = torch.where(start['paid_lump'], 0.01, self.clear_below)
             # late loans owe interest for each payment missed
-            missed = (start['states'] - 1).clamp(min=0) * (start['states'] < 7)
+            missed = (start['states'] - 1).clamp(min=0) * (start['states'] < CHARGED_OFF)
             self.current_interest_owed = self.current_balances * int_rate / 1200 * missed
 
         self.balances_history = [self.current_balances.clone()]

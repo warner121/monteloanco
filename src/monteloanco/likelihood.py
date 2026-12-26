@@ -22,7 +22,7 @@ import math
 import torch
 import torch.distributions as dist
 
-from .portfolio import MIN_LUMP_SHARE, STATE_STATUS, STATUSES, payment_made
+from .portfolio import CHARGED_OFF, MIN_LUMP_SHARE, N_STATES, STATE_STATUS, STATUSES, payment_made
 
 # Share of loans assumed to follow rules that are not modelled, such as those whose rate was cut
 # after issue. Without it one such loan can be impossible, which breaks training.
@@ -33,12 +33,12 @@ STATUS_MISMATCH = 0.01  # chance that an open or charged-off loan's status diffe
 
 def status_log_probs(device='cpu'):
     """
-    Log P(status | final state), (8, n_statuses). Paid off is never confused with the
+    Log P(status | final state), (7, n_statuses). Paid off is never confused with the
     rest, so settled loans always keep their outcome.
     """
     n = len(STATUSES)
-    probs = torch.full((8, n), STATUS_MISMATCH / (n - 2))
-    probs[torch.arange(8), STATE_STATUS] = 1 - STATUS_MISMATCH
+    probs = torch.full((N_STATES, n), STATUS_MISMATCH / (n - 2))
+    probs[torch.arange(N_STATES), STATE_STATUS] = 1 - STATUS_MISMATCH
     probs[:, 0] = 0.
     probs[0] = torch.eye(n)[0]
     return probs.log().to(device)
@@ -46,7 +46,7 @@ def status_log_probs(device='cpu'):
 
 def current_log_probs(logits, age_offsets):
     """
-    Log P(next state | up to date) by month, (n_loans, n_months + 1, 8). Only this row of
+    Log P(next state | up to date) by month, (n_loans, n_months + 1, 7). Only this row of
     the matrix changes with age. Month t is the move from month t - 1 to t.
     """
     return torch.log_softmax(logits[:, 1:2] + age_offsets, -1)
@@ -54,12 +54,12 @@ def current_log_probs(logits, age_offsets):
 
 def state_distributions(probs, current_probs, n_months):
     """
-    P(state) at the end of months 0 to `n_months`, starting up to date: (n_loans, n_months + 1, 8).
+    P(state) at the end of months 0 to `n_months`, starting up to date: (n_loans, n_months + 1, 7).
     `current_probs` replaces row 1 of `probs`, by month.
     """
     others = probs.clone()
     others[:, 1] = 0.
-    state = torch.zeros(len(probs), 1, 8, device=probs.device)
+    state = torch.zeros(len(probs), 1, N_STATES, device=probs.device)
     state[:, 0, 1] = 1.
     states = [state]
     # split by month once, as slicing inside the loop makes the backward pass several times slower
@@ -72,7 +72,7 @@ def last_payment_paths(logits, age_offsets, loan_amnt, installments, int_rate, n
     """
     Every way each loan could have made its last payment in `last_pymnt_month`, by the
     states before (dim 1) and after (dim 2) it. A month of 0 means nothing was ever paid.
-    Returns the log probability, total paid, last payment and final state, (n_loans, 8, 8).
+    Returns the log probability, total paid, last payment and final state, (n_loans, 7, 7).
     """
     n, device = len(logits), logits.device
     log_probs = torch.log_softmax(logits, -1)
@@ -80,8 +80,8 @@ def last_payment_paths(logits, age_offsets, loan_amnt, installments, int_rate, n
     loan = torch.arange(n, device=device)
     never_paid = (last_pymnt_month == 0).view(n, 1, 1)
     month = last_pymnt_month.clamp(min=1)
-    old = torch.arange(8, device=device).view(1, 8, 1)
-    new = torch.arange(8, device=device).view(1, 1, 8)
+    old = torch.arange(N_STATES, device=device).view(1, N_STATES, 1)
+    new = torch.arange(N_STATES, device=device).view(1, 1, N_STATES)
 
     # distribution over states in the month before the last payment
     before = state_distributions(log_probs.exp(), log_current.exp(), int(month.max()) - 1)[loan, month - 1]
@@ -97,19 +97,19 @@ def last_payment_paths(logits, age_offsets, loan_amnt, installments, int_rate, n
     total = n_paid * installment + last
 
     # after it, one state worse each month until charge-off, unless paid off
-    rolls = torch.stack([log_probs[:, i, i + 1] for i in range(1, 7)], 1).cumsum(1)
+    rolls = torch.stack([log_probs[:, i, i + 1] for i in range(1, CHARGED_OFF)], 1).cumsum(1)
     rolls = torch.cat([torch.zeros(n, 2, device=device), rolls], 1)  # log P(1 -> ... -> state), by state
     # leaving state 1 can only be the first of these moves, so depends on the loan's age then
     next_month = (last_pymnt_month + 1).clamp(max=log_current.shape[1] - 1)
     first_roll = (log_current[loan, next_month, 2] - log_probs[:, 1, 2]).view(n, 1, 1)
     months_after = (num_timesteps - last_pymnt_month).view(n, 1, 1)
-    rolled = (new + months_after).clamp(max=7).expand(n, 8, 8)
-    log_roll = rolls.gather(1, rolled.reshape(n, 64)).view(n, 8, 8) - rolls.view(n, 1, 8)
+    rolled = (new + months_after).clamp(max=CHARGED_OFF).expand(n, N_STATES, N_STATES)
+    log_roll = rolls.gather(1, rolled.reshape(n, N_STATES ** 2)).view(n, N_STATES, N_STATES) - rolls.view(n, 1, N_STATES)
     log_roll = log_roll + torch.where((new == 1) & (months_after > 0), first_roll, 0.)
     final = torch.where(settled, 0, rolled)
     log_roll = torch.where(settled, 0., log_roll)
 
-    possible = (old >= 1) & (old <= 6) & (new <= old) & (n_paid >= 0)
+    possible = (old >= 1) & (old < CHARGED_OFF) & (new <= old) & (n_paid >= 0)
     log_path = before.clamp(min=1e-30).log().unsqueeze(2) + log_move + log_roll
 
     # nothing ever paid: a single path, rolling from state 1 at month 0, kept in cell (1, 1)
@@ -117,19 +117,19 @@ def last_payment_paths(logits, age_offsets, loan_amnt, installments, int_rate, n
     from_start = log_roll_from_start(rolls, num_timesteps).view(n, 1, 1) + first_roll
     log_path = torch.where(never_paid, from_start, log_path)
     possible = torch.where(never_paid, single, possible)
-    final = torch.where(never_paid, (1 + num_timesteps).clamp(max=7).view(n, 1, 1), final)
+    final = torch.where(never_paid, (1 + num_timesteps).clamp(max=CHARGED_OFF).view(n, 1, 1), final)
     total, last = total.masked_fill(never_paid, 0.), last.masked_fill(never_paid, 0.)
 
     return log_path.masked_fill(~possible, float('-inf')), total, last, final
 
 
 def log_roll_from_start(rolls, num_timesteps):
-    return rolls.gather(1, (1 + num_timesteps).clamp(max=7).unsqueeze(1)).squeeze(1)
+    return rolls.gather(1, (1 + num_timesteps).clamp(max=CHARGED_OFF).unsqueeze(1)).squeeze(1)
 
 
 def boost_payoffs(age_offsets, lump_sums):
     """`age_offsets` for a loan that has already paid a lump sum."""
-    boost = torch.zeros(8, device=age_offsets.device)
+    boost = torch.zeros(N_STATES, device=age_offsets.device)
     boost[0] = 1.
     return age_offsets + boost * lump_sums.payoff_boost
 
@@ -183,10 +183,10 @@ def lump_sum_paths(logits, age_offsets, lump_sums, loan_amnt, installments, int_
     months_after = num_timesteps - last_pymnt_month
     rolls = torch.cat([torch.zeros(n, 1, device=device), log_current[
         loan, (last_pymnt_month + 1).clamp(max=log_current.shape[1] - 1), 2:3], torch.stack(
-        [log_probs[:, i, i + 1] for i in range(2, 7)], 1)], 1).cumsum(1)
-    log_roll = rolls.gather(1, months_after.clamp(0, 6).unsqueeze(1))
+        [log_probs[:, i, i + 1] for i in range(2, CHARGED_OFF)], 1)], 1).cumsum(1)
+    log_roll = rolls.gather(1, months_after.clamp(0, CHARGED_OFF - 1).unsqueeze(1))
     log_status = status_log_probs(device)
-    log_after = log_roll + log_status[(1 + months_after).clamp(max=7), status].unsqueeze(1)
+    log_after = log_roll + log_status[(1 + months_after).clamp(max=CHARGED_OFF), status].unsqueeze(1)
     log_settled = log_before + log_status[0, status].unsqueeze(1)
 
     paid_if_settled = (last_month - 1) * installment + share_if_settled * balance + last
@@ -214,7 +214,7 @@ def outcome_log_joint(logits, age_offsets, loan_amnt, installments, int_rate, nu
                       total_pre_chargeoff, last_pymnt_amnt, last_pymnt_month, status, amount_std, term=None):
     """
     Log probability of each loan's four outcomes together with each pair of states before
-    and after its last payment, and the final state of each: both (n_loans, 8, 8).
+    and after its last payment, and the final state of each: both (n_loans, 7, 7).
     """
     log_path, total, last, final = last_payment_paths(
         logits, age_offsets, loan_amnt, installments, int_rate, num_timesteps, last_pymnt_month)
@@ -231,7 +231,7 @@ def outcome_log_joint(logits, age_offsets, loan_amnt, installments, int_rate, nu
 def joint_with_lump_sums(logits, age_offsets, lump_sums, term=None, **loans_and_outcomes):
     """
     `outcome_log_joint` for paths without a lump sum, then `lump_sum_paths`, flattened and
-    joined to (n_loans, 64 + 4 * n_months). Also the final states and the lump sum shares.
+    joined to (n_loans, 49 + 4 * n_months). Also the final states and the lump sum shares.
     """
     without, final = outcome_log_joint(logits, age_offsets, **loans_and_outcomes)
     log_none = loans_and_outcomes['last_pymnt_month'] * torch.nn.functional.logsigmoid(-lump_sums.logit_rate)
@@ -261,14 +261,14 @@ def sample_known_path(logits, age_offsets, lump_sums, **loans_and_outcomes):
     log_joint, final, shares = joint_with_lump_sums(logits, age_offsets, lump_sums, **loans_and_outcomes)
     # loans the model cannot explain are taken to have paid an installment while up to date
     impossible = torch.isneginf(log_joint).all(1)
-    log_joint[impossible, 8 * 1 + 1] = 0.
+    log_joint[impossible, N_STATES * 1 + 1] = 0.
     cell = dist.Categorical(logits=log_joint).sample()
     loan = torch.arange(n, device=device)
-    old, new = cell // 8, cell % 8
-    settled = final[loan, old.clamp(max=7), new] == 0
+    old, new = cell // N_STATES, cell % N_STATES
+    settled = final[loan, old.clamp(max=CHARGED_OFF), new] == 0
 
-    has_lump = cell >= 64
-    lump_cell = (cell - 64).clamp(min=0)
+    has_lump = cell >= N_STATES ** 2
+    lump_cell = (cell - N_STATES ** 2).clamp(min=0)
     case, lump_month = lump_cell % 4, torch.where(has_lump, lump_cell // 4 + 1, 0)
     lump_share = torch.where(has_lump, shares.flatten(1)[loan, lump_cell], 0.)
     old = torch.where(has_lump, 1, old)
@@ -281,7 +281,7 @@ def sample_known_path(logits, age_offsets, lump_sums, **loans_and_outcomes):
     forward = state_distributions(probs, current_probs, max(int(month.max()) - 1, 0))
     path = torch.empty(n_months + 1, n, dtype=torch.long, device=device)
     for t in range(n_months, 0, -1):
-        after = torch.where(settled, 0, (new + t - month).clamp(max=7))
+        after = torch.where(settled, 0, (new + t - month).clamp(max=CHARGED_OFF))
         state = torch.where(t >= month, after, old)
         earlier = t < month - 1
         if earlier.any():

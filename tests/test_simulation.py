@@ -11,7 +11,7 @@ from monteloanco import Template
 from monteloanco.data import loan_tensors, observed_outcomes, origination_tensor
 from monteloanco.likelihood import last_payment_paths, outcome_log_prob
 from monteloanco.model import model, observation_std, scaled
-from monteloanco.portfolio import STATE_STATUS, STATUSES, Portfolio
+from monteloanco.portfolio import CHARGED_OFF, N_STATES, STATE_STATUS, STATUSES, Portfolio
 from monteloanco.scoring import default_probability, loan_embeddings
 from monteloanco.simulation import event_rates_by_age, project, simulate_matrix, simulate_outcomes, simulated_profit
 from monteloanco.training import build_networks, trained_features, trained_networks
@@ -184,7 +184,7 @@ def test_cashflows_are_consistent(sample):
     owed = balances[months, torch.arange(len(months))]
     np.testing.assert_allclose(repaid + owed, np.tile(sample.loan_amnt.values, 5), rtol=0, atol=5)
 
-    for closed in (0, 7):  # paid off, charged off
+    for closed in (0, CHARGED_OFF):  # paid off, charged off
         was_closed = states[:-1] == closed
         assert was_closed.any()
         assert (states[1:][was_closed] == closed).all()
@@ -217,7 +217,7 @@ def test_likelihood_matches_simulation():
     months = torch.arange(term + 1)
     terms = [torch.full((term + 1,), float(loan[name][0])) for name in ('loan_amnt', 'installment', 'int_rate')]
     log_path, total, last, final = last_payment_paths(
-        Template.DEMO_LOGITS.expand(term + 1, 8, 8), age_offsets.expand(term + 1, -1, -1), *terms, torch.full((term + 1,), term), months)
+        Template.DEMO_LOGITS.expand(term + 1, N_STATES, N_STATES), age_offsets.expand(term + 1, -1, -1), *terms, torch.full((term + 1,), term), months)
     path = log_path.exp()
     exact = torch.zeros(shape).index_put_(
         (months.view(-1, 1, 1).expand_as(final), STATE_STATUS[final]), path, accumulate=True)
@@ -251,7 +251,7 @@ def test_likelihood_recognises_lump_sums(sample):
             'last_pymnt_month': portfolio.get_last_payment_month(),
             'status': portfolio.get_status(),
         }
-        logits = Template.DEMO_LOGITS.expand(len(noise), 8, 8)
+        logits = Template.DEMO_LOGITS.expand(len(noise), N_STATES, N_STATES)
         age_offsets = nets['age_effect'](loans['term'], int(loans['num_timesteps'].max()))
         fit = {}
         for logit_rate in (-5., -4., -3.):

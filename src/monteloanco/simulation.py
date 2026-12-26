@@ -8,7 +8,7 @@ from sklearn.metrics import r2_score, root_mean_squared_error
 from .data import loan_tensors, observed_outcomes, origination_tensor, outcome_tensors
 from .likelihood import sample_known_path
 from .model import guide, model, monthly_offsets, observation_std, quarters_needed, scaled
-from .portfolio import STATE_STATUS, STATUSES, Portfolio
+from .portfolio import CHARGED_OFF, STATE_STATUS, STATUSES, Portfolio
 from .training import trained_features, trained_networks
 from .transitions import Template, construct_transition_logits
 
@@ -78,11 +78,11 @@ def project(loans, n_sims=1, device='cpu', extra_months=12, recession=None):
     states = path[
         months - 1, torch.arange(len(months), device=device)]
     # where a sampled state disagrees with the known status, use the status
-    known = torch.tensor([0, 1, 2, 3, 7], device=device)[outcomes['status']]
+    known = torch.tensor([0, 1, 2, 3, CHARGED_OFF], device=device)[outcomes['status']]
     states = torch.where(STATE_STATUS.to(device)[states] == outcomes['status'], states, known)
 
     balances = torch.tensor(loans.out_prncp.values).repeat(n_sims).to(device)
-    start = {'months': months, 'states': states, 'balances': balances * ((states > 0) & (states < 7)),
+    start = {'months': months, 'states': states, 'balances': balances * ((states > 0) & (states < CHARGED_OFF)),
              'paid_lump': lump_month > 0}
     inputs['num_timesteps'] = (inputs['term'] + extra_months - months).clamp(min=1)
     conditioned = pyro.condition(model, data={'z': embeddings})
@@ -91,7 +91,7 @@ def project(loans, n_sims=1, device='cpu', extra_months=12, recession=None):
 
 @torch.no_grad()
 def simulate_matrix(loans, probs, n_sims=1, device='cpu'):
-    """As `predict`, but with one given (8, 8) transition matrix for every loan."""
+    """As `predict`, but with one given (7, 7) transition matrix for every loan."""
     portfolio = Portfolio(**loan_tensors(loans, device, n_sims), device=device)
     for _ in range(portfolio.max_timesteps):
         states = torch.distributions.Categorical(probs.to(device)[portfolio.current_hidden_states]).sample()

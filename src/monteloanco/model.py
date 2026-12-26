@@ -134,7 +134,7 @@ def lump_sum_share(lump_sums):
 
 def monthly_offsets(age_effect, calendar, snapshot_effect, loans, n_months, embeddings):
     """
-    Offsets to row 1 of each loan's matrix in months 0 to `n_months`, (n_loans, n_months + 1, 8),
+    Offsets to row 1 of each loan's matrix in months 0 to `n_months`, (n_loans, n_months + 1, 7),
     from its age and embedding and the calendar quarter, plus `snapshot_effect`: on payoffs in the
     month of the snapshot, and on arrears in its quarter.
     `calendar` is (n_paths, n_quarters, 2), where
