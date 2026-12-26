@@ -1,24 +1,29 @@
 """Reading each loan's transition matrix and reducing it to a single risk score."""
 import torch
 
-from .data import loan_tensors, outcome_tensors
-from .training import trained_networks
+from .data import loan_tensors, origination_tensor, outcome_tensors
+from .training import trained_features, trained_networks
 from .transitions import construct_transition_logits
 
 
 @torch.no_grad()
-def loan_embeddings(loans, device='cpu'):
-    """Each loan's embedding given its known outcomes, at the posterior mean: (n_loans, embedding_size)."""
-    return trained_networks()['encoder'](**loan_tensors(loans, device), **outcome_tensors(loans, device))[0]
+def loan_embeddings(loans, known_outcomes=False, device='cpu'):
+    """
+    Each loan's mean embedding, (n_loans, embedding_size): predicted from its origination
+    data, or with `known_outcomes`, as moved by what happened, which is not a prediction.
+    """
+    networks, x = trained_networks(), origination_tensor(loans, trained_features(), device)
+    embeddings = networks['scorecard'](x)
+    if known_outcomes:
+        embeddings = embeddings + networks['encoder'](
+            x, **loan_tensors(loans, device), **outcome_tensors(loans, device))[0]
+    return embeddings
 
 
 @torch.no_grad()
-def transition_probs(loans, device='cpu'):
-    """
-    Each loan's transition matrix, (n_loans, 8, 8), given its known outcomes. It
-    describes what happened, so is not a prediction made at origination.
-    """
-    offsets = trained_networks()['decoder'](loan_embeddings(loans, device))
+def transition_probs(loans, known_outcomes=False, device='cpu'):
+    """Each loan's transition matrix, (n_loans, 8, 8), at its mean embedding from `loan_embeddings`."""
+    offsets = trained_networks()['decoder'](loan_embeddings(loans, known_outcomes, device))
     return torch.softmax(construct_transition_logits(offsets), dim=-1)
 
 

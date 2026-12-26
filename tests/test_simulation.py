@@ -8,7 +8,7 @@ from monteloanco import Template
 from monteloanco.data import observed_outcomes
 from monteloanco.likelihood import last_payment_paths
 from monteloanco.portfolio import STATE_STATUS, STATUSES
-from monteloanco.scoring import loan_embeddings
+from monteloanco.scoring import default_probability, loan_embeddings, transition_probs
 from monteloanco.simulation import simulate_matrix, simulated_profit
 
 OUTCOMES = ['total_pre_chargeoff', 'last_pymnt_amnt']
@@ -50,6 +50,20 @@ def test_profit_by_band(predicted):
     assert error.abs().max() < 0.05, f'error by band: {error.round(3).tolist()}'
 
 
+def test_charge_offs_by_risk_band(predicted):
+    """
+    Rank loans by their predicted 12-month default probability, split them into 5 bands,
+    and compare simulated with actual charge-offs in each, to within 3 points.
+    """
+    score = default_probability(transition_probs(predicted.loans)).numpy()
+    band = pd.qcut(pd.Series(score).rank(method='first'), 5, labels=False)
+    simulated = pd.Series((predicted.outcomes['status'] == 4).mean(0)).groupby(band).mean()
+    actual = pd.Series(observed_outcomes(predicted.loans).status.values == 4).groupby(band).mean()
+    table = pd.DataFrame({'simulated': simulated, 'actual': actual}).round(3)
+    print(f'\ncharge-offs by risk band\n{table.to_string()}')
+    assert (simulated - actual).abs().max() < 0.03, table.to_dict('list')
+
+
 def test_reconstruction_ends_as_known(reconstructed):
     """Reconstructed histories should end in each loan's known month, status and total paid."""
     actual = observed_outcomes(reconstructed.loans)
@@ -60,14 +74,15 @@ def test_reconstruction_ends_as_known(reconstructed):
 
 def test_young_loans_stay_near_prior(trained):
     """
-    A loan that is current after 3 months or less says little, so its embedding should stay
-    near the prior (mean 0), and nearer than those of loans that were charged off.
+    A loan that is current after 3 months or less says little, so its outcomes should
+    hardly move its embedding, and less than those of loans that were charged off.
     """
-    embeddings = loan_embeddings(trained.loans).norm(dim=1).numpy()
+    shift = loan_embeddings(trained.loans, known_outcomes=True) - loan_embeddings(trained.loans)
+    shift = shift.norm(dim=1).numpy()
     young = (trained.loans.n_report_d <= 3) & (trained.loans.loan_status == 'Current')
     charged_off = trained.loans.loan_status == 'Charged Off'
-    assert np.median(embeddings[young]) < 0.5
-    assert np.median(embeddings[young]) < np.median(embeddings[charged_off])
+    assert np.median(shift[young]) < 0.5
+    assert np.median(shift[young]) < np.median(shift[charged_off])
 
 
 def test_cashflows_are_consistent(sample):

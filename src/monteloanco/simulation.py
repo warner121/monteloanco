@@ -5,11 +5,11 @@ import pyro
 import torch
 from sklearn.metrics import r2_score, root_mean_squared_error
 
-from .data import loan_tensors, observed_outcomes, outcome_tensors
+from .data import loan_tensors, observed_outcomes, origination_tensor, outcome_tensors
 from .likelihood import sample_known_path
 from .model import guide, model, observation_std, scaled
 from .portfolio import STATUSES, Portfolio
-from .training import trained_networks
+from .training import trained_features, trained_networks
 from .transitions import Template, construct_transition_logits
 
 
@@ -20,7 +20,8 @@ def predict(loans, n_sims=1, device='cpu'):
     alone, without looking at its outcomes. Returns the Portfolio, whose columns are the
     full set of loans repeated `n_sims` times.
     """
-    return model(loan_tensors(loans, device, n_sims), **trained_networks())
+    x = origination_tensor(loans, trained_features(), device, n_sims)
+    return model(loan_tensors(loans, device, n_sims), x, **trained_networks())
 
 
 @torch.no_grad()
@@ -30,8 +31,8 @@ def reconstruct(loans, n_sims=1, device='cpu'):
     show what is likely to have happened in each past month. Not a prediction.
     """
     inputs, outcomes = loan_tensors(loans, device, n_sims), outcome_tensors(loans, device, n_sims)
-    networks = trained_networks()
-    logits = construct_transition_logits(networks['decoder'](guide(inputs, outcomes, **networks)))
+    x, networks = origination_tensor(loans, trained_features(), device, n_sims), trained_networks()
+    logits = construct_transition_logits(networks['decoder'](guide(inputs, x, outcomes, **networks)))
     portfolio = Portfolio(**inputs, device=device)
     for states in sample_known_path(logits, **scaled(inputs, outcomes)):
         portfolio.step(states)

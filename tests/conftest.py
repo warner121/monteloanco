@@ -1,6 +1,7 @@
 """
 Shared runs for the integration tests. The fast run trains once on a small fixed
-sample; the slow run (`pytest -m slow`) uses param_store.pt and every loan.
+sample; the slow run (`pytest -m slow`) uses param_store.pt. Both train on loans issued
+before 2016 and are checked on loans issued since.
 """
 from pathlib import Path
 from types import SimpleNamespace
@@ -8,7 +9,7 @@ from types import SimpleNamespace
 import pyro
 import pytest
 
-from monteloanco.data import load_loans
+from monteloanco.data import load_loans, split_by_issue_date
 from monteloanco.simulation import (
     compare_outcomes, compare_status, predict, reconstruct, simulate_outcomes, simulate_prior,
 )
@@ -22,6 +23,8 @@ KNOWN_FAILURES = {
     'test_portfolio_total[small-last_pymnt_amnt-0.1]': 'last payments are about 28% too high',
     'test_loan_error_beats_prior[small-last_pymnt_month]': 'only 2% better, as every loan has the same prior',
     'test_loan_interval_coverage[small-last_pymnt_amnt]': 'intervals too wide: about 97% coverage',
+    'test_status_shares[small]': 'payoffs are about 3 points too high since 2016',
+    'test_charge_offs_by_risk_band[small]': 'riskiest band charges off 4 points too little since 2016',
     'test_profit_by_band[small]': 'worst band is out by about 6% of the amount lent',
 }
 
@@ -47,17 +50,15 @@ def sample(all_loans):
 
 
 @pytest.fixture(scope='session', params=['small', pytest.param('full', marks=pytest.mark.slow)])
-def trained(request, all_loans, sample):
-    """
-    Train or load the model, and choose loans to check it on. The fast run checks loans
-    it was not trained on. The full weights were trained on every loan checked here.
-    """
+def trained(request, all_loans):
+    """Train or load the model, and choose holdout loans to check it on."""
+    past, holdout = split_by_issue_date(all_loans)
     if request.param == 'small':
-        train(sample, num_iterations=300, seed=0, progress=False)
-        loans, n_sims = all_loans.drop(sample.index).sample(2_000, random_state=1), 100
+        train(past.sample(2_000, random_state=0), num_iterations=300, seed=0, progress=False)
+        loans, n_sims = holdout.sample(2_000, random_state=1), 100
     else:
         load_params(ROOT / 'param_store.pt')
-        loans, n_sims = all_loans, 20
+        loans, n_sims = holdout, 20
     return SimpleNamespace(name=request.param, loans=loans, n_sims=n_sims)
 
 

@@ -1,31 +1,46 @@
 """Fitting the model, and saving and loading what it learned."""
-import warnings
+import pickle
 
 import pyro
 import torch
 from tqdm.auto import tqdm
 
-from .data import loan_tensors, outcome_tensors
-from .model import OutcomeEncoderNet, guide, model
+from .data import FEATURES, loan_tensors, origination_tensor, outcome_tensors
+from .model import OutcomeEncoderNet, ScorecardNet, guide, model
 from .transitions import EmbeddingDecoderNet
 
-NETWORKS = {'decoder': EmbeddingDecoderNet, 'encoder': OutcomeEncoderNet}
+# Names of the FEATURES the parameters in the pyro param store were trained on
+_trained = {'features': None}
 
 
-def train(loans, num_iterations, lr=0.01, batch_size=10_000, embedding_size=3, device='cpu', seed=None, progress=True):
+def build_networks(n_features, embedding_size, device='cpu'):
+    return {
+        'decoder': EmbeddingDecoderNet(embedding_size).to(device),
+        'scorecard': ScorecardNet(n_features, embedding_size).to(device),
+        'encoder': OutcomeEncoderNet(n_features, embedding_size).to(device),
+    }
+
+
+def train(loans, num_iterations, features=tuple(FEATURES), lr=0.01, batch_size=10_000, embedding_size=3,
+          device='cpu', seed=None, progress=True):
     """
     Fit the model with SVI on random batches of loans, replacing anything in the pyro
     param store. The learning rate falls to a tenth by the end. Returns the loss per
     loan at each step.
+
+    `features` names the origination data the scorecard sees, from data.FEATURES. With
+    none, the model learns only the portfolio's average.
     """
     if seed is not None:
         pyro.set_rng_seed(seed)
     pyro.clear_param_store()
+    _trained['features'] = tuple(features)
 
-    networks = {name: net(embedding_size).to(device) for name, net in NETWORKS.items()}
+    networks = build_networks(len(features), embedding_size, device)
     optim = pyro.optim.ClippedAdam({'lr': lr, 'lrd': 0.1 ** (1 / num_iterations)})
     svi = pyro.infer.SVI(model=model, guide=guide, optim=optim, loss=pyro.infer.Trace_ELBO())
     inputs, outcomes = loan_tensors(loans, device), outcome_tensors(loans, device)
+    x = origination_tensor(loans, features, device)
     n = len(loans)
 
     losses = []
@@ -33,41 +48,47 @@ def train(loans, num_iterations, lr=0.01, batch_size=10_000, embedding_size=3, d
         for _ in range(num_iterations):
             rows = torch.randint(n, (batch_size,), device=device) if batch_size < n else slice(None)
             losses.append(svi.step(
-                {k: v[rows] for k, v in inputs.items()}, {k: v[rows] for k, v in outcomes.items()},
-                n_total=n, embedding_size=embedding_size, **networks) / n)
+                {k: v[rows] for k, v in inputs.items()}, x[rows], {k: v[rows] for k, v in outcomes.items()},
+                n_total=n, **networks) / n)
             bar.set_postfix(loss=f'{losses[-1]:.4g}')
             bar.update(1)
     return losses
 
 
-def trained_networks():
-    """The trained decoder and encoder, and the embedding size, as arguments for the model and guide."""
-    params = pyro.get_param_store()
-    if 'decoder$$$linear.weight' not in params:
+def trained_features():
+    """Names of the origination data the trained model uses."""
+    if _trained['features'] is None:
         raise RuntimeError('No trained parameters: call train() or load_params() first')
+    return _trained['features']
+
+
+def trained_networks():
+    """The trained decoder, scorecard and encoder, as arguments for the model and guide."""
+    features, params = trained_features(), pyro.get_param_store()
     weight = params['decoder$$$linear.weight']
-    embedding_size = weight.shape[1]
-    networks = {}
-    for name, net in NETWORKS.items():
+    with torch.random.fork_rng(devices=[]):  # initial weights are overwritten, so don't use up random numbers
+        networks = build_networks(len(features), weight.shape[1], weight.device)
+    for name, net in networks.items():
         prefix = f'{name}$$$'
-        with torch.random.fork_rng(devices=[]):  # initial weights are overwritten, so don't use up random numbers
-            networks[name] = net(embedding_size).to(weight.device)
-        networks[name].load_state_dict(
-            {k.removeprefix(prefix): params[k].detach() for k in params if k.startswith(prefix)})
-    return {**networks, 'embedding_size': embedding_size}
+        net.load_state_dict({k.removeprefix(prefix): params[k].detach() for k in params if k.startswith(prefix)})
+    return networks
 
 
 def save_params(path='param_store.pt'):
-    """Save everything needed to predict and reconstruct: the decoder and encoder."""
-    pyro.get_param_store().save(path)
+    """Save everything needed to predict and reconstruct: the networks and which data they use."""
+    params = pyro.get_param_store()
+    torch.save({'features': list(trained_features()), 'params': {k: params[k].detach().cpu() for k in params}}, path)
 
 
 def load_params(path='param_store.pt', device='cpu'):
-    """Load trained parameters. The file is unpickled, so only load files you trust."""
+    """Load trained parameters."""
     pyro.clear_param_store()
-    with warnings.catch_warnings():
-        warnings.simplefilter('ignore', FutureWarning)  # torch.load's pickle warning, noted above
-        pyro.get_param_store().load(path, map_location=torch.device(device))
-    if 'decoder$$$linear.weight' not in pyro.get_param_store():
-        pyro.clear_param_store()
-        raise ValueError(f'{path} is from an older version of the model: retrain with 03_model.ipynb')
+    _trained['features'] = None
+    try:
+        saved = torch.load(path, map_location=torch.device(device), weights_only=True)
+        features, params = saved['features'], saved['params']
+    except (KeyError, pickle.UnpicklingError) as error:
+        raise ValueError(f'{path} is from an older version of the model: retrain with 03_model.ipynb') from error
+    for name, value in params.items():
+        pyro.param(name, value)
+    _trained['features'] = tuple(features)

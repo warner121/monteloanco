@@ -4,8 +4,16 @@ import torch
 
 LOAN_COLUMNS = [
     'id', 'loan_amnt', 'int_rate', 'installment', 'n_report_d', 'total_pre_chargeoff', 'last_pymnt_amnt',
-    'last_pymnt_month', 'loan_status',
+    'last_pymnt_month', 'loan_status', 'issue_d', 'term_numeric', 'grade', 'sub_grade',
 ]
+
+# What the scorecard may see, each known at origination and scaled to roughly unit size
+FEATURES = {
+    'int_rate': lambda loans: (loans.int_rate - 13) / 5,
+    'term_60': lambda loans: loans.term_numeric == 60,
+}
+
+HOLDOUT_START = '2016-01-01'
 
 
 # loan_status in the snapshot, as an index into portfolio.STATUSES
@@ -50,12 +58,18 @@ def prepare_snapshot(df):
 
 def load_loans(path='training.jsonl.gz'):
     """Load a loan sample."""
-    return pd.read_json(path, lines=True)
+    return pd.read_json(path, lines=True, convert_dates=['issue_d'])
+
+
+def split_by_issue_date(loans, holdout_start=HOLDOUT_START):
+    """Loans to train on, issued before `holdout_start`, and the holdout, issued from then on."""
+    holdout = loans.issue_d >= holdout_start
+    return loans[~holdout], loans[holdout]
 
 
 def loan_tensors(loans, device='cpu', n_sims=1):
     """
-    What is known about loans at origination, plus how many months to simulate, as tensors.
+    Loan terms, and how many months to simulate, as tensors.
     With `n_sims` the whole set of loans is repeated that many times, back to back.
     """
     def column(name):
@@ -67,6 +81,13 @@ def loan_tensors(loans, device='cpu', n_sims=1):
         int_rate=column('int_rate'),
         num_timesteps=column('n_report_d'),
     )
+
+
+def origination_tensor(loans, features, device='cpu', n_sims=1):
+    """The named FEATURES of each loan, (n_loans, n_features), repeated as in `loan_tensors`."""
+    columns = [torch.tensor(FEATURES[name](loans).values.astype('float32')) for name in features]
+    x = torch.stack(columns, 1) if columns else torch.zeros(len(loans), 0)
+    return x.repeat(n_sims, 1).to(device)
 
 
 def observed_outcomes(loans):

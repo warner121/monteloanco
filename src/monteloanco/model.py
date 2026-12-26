@@ -14,11 +14,11 @@ from .transitions import construct_transition_logits
 # ---------------------------------
 # Level 1 -- embedding, the loan's risk profile:
 #
-#   z_i  ~  Normal(0, 1)                          shape: (embedding_size,)
+#   z_i  ~  Normal( f(x_i), 1 )                   shape: (embedding_size,)
 #
-#     Every loan has the same prior for now. The next step is to centre it on f(x_i),
-#     where x_i is the loan's origination data, which makes the model a scorecard. The
-#     spread of 1 is then what x_i cannot explain, and the decoder sets its scale.
+#     x_i is the loan's origination data and f, a small network, is the scorecard. The
+#     spread of 1 is what x_i cannot explain, and the decoder sets its scale. With no
+#     origination data f is 0, so every loan has the same prior.
 #
 # Level 2 -- transition matrix:
 #
@@ -44,8 +44,8 @@ from .transitions import construct_transition_logits
 # Given outcomes (training), Level 3 is summed out exactly in likelihood.py, so no states
 # are sampled. Without them (prediction), states are sampled and run through the Portfolio.
 #
-# The guide is q(z_i | outcomes_i): one network, shared by all loans, that reads a loan's
-# outcomes. A loan with little history says little about z_i, so stays near the prior.
+# The guide is q(z_i | x_i, outcomes_i): one network, shared by all loans, that reads a
+# loan's outcomes and moves its embedding away from f(x_i). A loan with little history says little about z_i, so stays near the prior.
 #
 # Running the model alone predicts loans whose outcomes are not known. Running it with the
 # guide describes loans whose outcomes are, so it must never be scored as a prediction.
@@ -56,21 +56,39 @@ def observation_std(num_timesteps, scaling_factor=1):
     return (100. / scaling_factor) * torch.sqrt(num_timesteps.float())
 
 
+class ScorecardNet(nn.Module):
+    """f: a loan's origination data to the prior mean of its embedding, or 0 if there is no data."""
+
+    def __init__(self, n_features: int, embedding_size: int, hidden_size: int = 32):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(n_features, hidden_size), nn.SiLU(),
+            nn.Linear(hidden_size, embedding_size),
+        ) if n_features else None
+        self.embedding_size = embedding_size
+
+    def forward(self, x):
+        return self.net(x) if self.net else x.new_zeros(len(x), self.embedding_size)
+
+
 class OutcomeEncoderNet(nn.Module):
-    """The guide's network: a loan's terms and outcomes to the mean and spread of its embedding."""
+    """
+    The guide's network: a loan's origination data, terms and outcomes to the shift of its
+    embedding from the prior mean, and its spread.
+    """
 
     N_FEATURES = len(STATUSES) + 9
 
-    def __init__(self, embedding_size: int, hidden_size: int = 64):
+    def __init__(self, n_features: int, embedding_size: int, hidden_size: int = 64):
         super().__init__()
         self.net = nn.Sequential(
-            nn.Linear(self.N_FEATURES, hidden_size), nn.SiLU(),
+            nn.Linear(self.N_FEATURES + n_features, hidden_size), nn.SiLU(),
             nn.Linear(hidden_size, hidden_size), nn.SiLU(),
             nn.Linear(hidden_size, 2 * embedding_size),
         )
 
     @staticmethod
-    def features(loan_amnt, installments, int_rate, num_timesteps,
+    def outcome_features(loan_amnt, installments, int_rate, num_timesteps,
                  total_pre_chargeoff, last_pymnt_amnt, last_pymnt_month, status):
         """Everything the likelihood uses, as ratios of roughly unit size."""
         months, last_month = num_timesteps.float(), last_pymnt_month.float()
@@ -89,16 +107,16 @@ class OutcomeEncoderNet(nn.Module):
             ], 1).float().clamp(-5, 5),
         ], 1)
 
-    def forward(self, **loans_and_outcomes):
-        mean, raw_std = self.net(self.features(**loans_and_outcomes)).chunk(2, dim=1)
-        return mean, nn.functional.softplus(raw_std + 0.5) + 1e-3
+    def forward(self, x, **loans_and_outcomes):
+        shift, raw_std = self.net(torch.cat([x, self.outcome_features(**loans_and_outcomes)], 1)).chunk(2, dim=1)
+        return shift, nn.functional.softplus(raw_std + 0.5) + 1e-3
 
 
-def model(loans, outcomes=None, *, decoder, encoder=None, embedding_size=3, n_total=None,
+def model(loans, x, outcomes=None, *, decoder, scorecard, encoder=None, n_total=None,
           scaling_factor=1_000_000):
     """
-    Generative model for a batch of loans, as set out above. `loans` and `outcomes` are
-    from `loan_tensors` and `outcome_tensors`. With outcomes, for training, it returns
+    Generative model for a batch of loans, as set out above. `loans`, `x` and
+    `outcomes` are from `loan_tensors`, `origination_tensor` and `outcome_tensors`. With outcomes, for training, it returns
     nothing. Without, it simulates and returns the Portfolio.
 
     `n_total` is the number of loans the batch was drawn from, to scale the loss.
@@ -106,10 +124,11 @@ def model(loans, outcomes=None, *, decoder, encoder=None, embedding_size=3, n_to
     num_timesteps = loans['num_timesteps']
     batch_size, device = len(num_timesteps), num_timesteps.device
     pyro.module('decoder', decoder)
+    if scorecard.net:
+        pyro.module('scorecard', scorecard)
 
     with pyro.plate('loans', n_total or batch_size, subsample=torch.arange(batch_size, device=device), dim=-1):
-        embeddings = pyro.sample(
-            'z', dist.Normal(torch.zeros(batch_size, embedding_size, device=device), 1.).to_event(1))
+        embeddings = pyro.sample('z', dist.Normal(scorecard(x), 1.).to_event(1))
         logits = construct_transition_logits(decoder(embeddings))
 
         if outcomes is not None:
@@ -124,13 +143,15 @@ def model(loans, outcomes=None, *, decoder, encoder=None, embedding_size=3, n_to
     return portfolio
 
 
-def guide(loans, outcomes, *, encoder, decoder=None, embedding_size=3, n_total=None, scaling_factor=1_000_000):
-    """Approximate posterior of each loan's embedding given its outcomes. Returns a sample of it."""
+def guide(loans, x, outcomes, *, encoder, scorecard, decoder=None, n_total=None, scaling_factor=1_000_000):
+    """Approximate posterior of each loan's embedding given its data and outcomes. Returns a sample of it."""
     batch_size, device = len(loans['num_timesteps']), loans['num_timesteps'].device
     pyro.module('encoder', encoder)
-    mean, std = encoder(**loans, **outcomes)
+    if scorecard.net:
+        pyro.module('scorecard', scorecard)
+    shift, std = encoder(x, **loans, **outcomes)
     with pyro.plate('loans', n_total or batch_size, subsample=torch.arange(batch_size, device=device), dim=-1):
-        return pyro.sample('z', dist.Normal(mean, std).to_event(1))
+        return pyro.sample('z', dist.Normal(scorecard(x) + shift, std).to_event(1))
 
 
 def scaled(loans, outcomes, scaling_factor=1_000_000):
