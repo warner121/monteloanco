@@ -78,7 +78,8 @@ class EmbeddingDecoderNet(nn.Module):
 class AgeEffectNet(nn.Module):
     """
     How the chances that an up-to-date loan pays off, or falls into arrears, change with
-    its age. Shared by all loans, as one snapshot cannot show it for each.
+    its age. The average curve is shared by all loans, and a loan's embedding shifts its
+    starting offset and slope: high-risk loans fall into arrears sooner after issue.
 
     Each chance has a starting offset that fades out, and a slope over the share of the
     term elapsed. Payoffs keep rising until the end of the term, while arrears build up
@@ -88,19 +89,25 @@ class AgeEffectNet(nn.Module):
 
     COLUMNS = [0, 2]  # from state 1 (up to date) to paid off, and to one month late
 
-    def __init__(self):
+    def __init__(self, embedding_size: int = 3):
         super().__init__()
         self.first_month = nn.Parameter(torch.zeros(2))
         self.start = nn.Parameter(torch.zeros(2))
         self.log_fade_months = nn.Parameter(torch.full((2,), 6.).log())
         self.slope = nn.Parameter(torch.zeros(2))
+        self.by_embedding = nn.Linear(embedding_size, 4, bias=False)  # shifts to start, then slope
+        nn.init.zeros_(self.by_embedding.weight)
 
-    def forward(self, term, n_months):
-        """Offsets to the logits of row 1 in months 0 to `n_months`: (n_loans, n_months + 1, 8)."""
+    def forward(self, term, n_months, embeddings=None):
+        """Offsets to the logits of row 1 in months 0 to `n_months`: (n_loans, n_months + 1, 8). Without embeddings, the average curve."""
+        start, slope = self.start, self.slope
+        if embeddings is not None:
+            start_shift, slope_shift = self.by_embedding(embeddings).unsqueeze(1).chunk(2, dim=2)
+            start, slope = start + start_shift, slope + slope_shift
         month = torch.arange(n_months + 1, device=term.device).float()
-        faded = self.start * torch.exp(-(month - 1).clamp(min=0).unsqueeze(1) / self.log_fade_months.exp())
+        faded = start * torch.exp(-(month - 1).clamp(min=0).unsqueeze(1) / self.log_fade_months.exp())
         elapsed = (month / term.float().unsqueeze(1)).clamp(max=1)
-        effect = faded + self.slope * elapsed.unsqueeze(2) + (month == 1).unsqueeze(1) * self.first_month
+        effect = faded + slope * elapsed.unsqueeze(2) + (month == 1).unsqueeze(1) * self.first_month
         offsets = torch.zeros(len(term), n_months + 1, 8, device=term.device)
         offsets[:, :, self.COLUMNS] = effect
         return offsets

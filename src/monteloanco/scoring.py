@@ -23,8 +23,9 @@ def loan_embeddings(loans, known_outcomes=False, device='cpu'):
 
 def _logits(loans, known_outcomes, device, n_months):
     networks = trained_networks()
-    logits = construct_transition_logits(networks['decoder'](loan_embeddings(loans, known_outcomes, device)))
-    return logits, networks['age_effect'](loan_tensors(loans, device)['term'], n_months)
+    embeddings = loan_embeddings(loans, known_outcomes, device)
+    logits = construct_transition_logits(networks['decoder'](embeddings))
+    return logits, networks['age_effect'](loan_tensors(loans, device)['term'], n_months, embeddings)
 
 
 @torch.no_grad()

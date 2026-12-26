@@ -13,6 +13,10 @@ from .transitions import AgeEffectNet, CalendarNet, EmbeddingDecoderNet, LumpSum
 _trained = {'features': None}
 
 
+# Share of the learning rate left at the end. At 0.1, training stopped short of the best fit and
+# charge-offs on the loans it trained on came out 3-5% lower.
+FINAL_LR = 0.005
+
 # Most loans' worth of evidence to weigh against the prior on good and bad times. With millions of
 # loans, noise in early quarters with few loans would otherwise make the swings far too large.
 MAX_EVIDENCE = 100_000
@@ -22,7 +26,7 @@ def build_networks(n_features, embedding_size, device='cpu'):
     return {
         'decoder': EmbeddingDecoderNet(embedding_size).to(device),
         'scorecard': ScorecardNet(n_features, embedding_size).to(device),
-        'age_effect': AgeEffectNet().to(device),
+        'age_effect': AgeEffectNet(embedding_size).to(device),
         'lump_sums': LumpSumNet().to(device),
         'calendar': CalendarNet(N_QUARTERS).to(device),
         'encoder': OutcomeEncoderNet(n_features, embedding_size).to(device),
@@ -33,7 +37,7 @@ def train(loans, num_iterations, features=DEFAULT_FEATURES, lr=0.03, batch_size=
           device='cpu', seed=None, progress=True):
     """
     Fit the model with SVI on random batches of loans, replacing anything in the pyro
-    param store. The learning rate falls to a tenth by the end. Returns the loss per
+    param store. The learning rate falls to FINAL_LR of `lr` by the end. Returns the loss per
     loan at each step.
 
     `features` names the origination data the scorecard sees, from data.FEATURES. With
@@ -45,7 +49,7 @@ def train(loans, num_iterations, features=DEFAULT_FEATURES, lr=0.03, batch_size=
     _trained['features'] = tuple(features)
 
     networks = build_networks(len(features), embedding_size, device)
-    optim = pyro.optim.ClippedAdam({'lr': lr, 'lrd': 0.1 ** (1 / num_iterations)})
+    optim = pyro.optim.ClippedAdam({'lr': lr, 'lrd': FINAL_LR ** (1 / num_iterations)})
     svi = pyro.infer.SVI(model=model, guide=guide, optim=optim, loss=pyro.infer.Trace_ELBO())
     inputs, outcomes = loan_tensors(loans, device), outcome_tensors(loans, device)
     x = origination_tensor(loans, features, device)
