@@ -6,61 +6,59 @@ import torch
 from tqdm.auto import tqdm
 
 from .data import loan_tensors, outcome_tensors
-from .model import PRIOR_WEIGHT, guide, model
+from .model import OutcomeEncoderNet, guide, model
 from .transitions import EmbeddingDecoderNet
 
-BATCH_ID = 0  # all loans are trained as one batch, and this prefixes their parameter names
-EMBEDDINGS = f'{BATCH_ID}_alpha_loc'
-DECODER = 'transition_net'
+NETWORKS = {'decoder': EmbeddingDecoderNet, 'encoder': OutcomeEncoderNet}
 
 
-def train(loans, num_iterations, lr=0.001, embedding_size=3, device='cpu', seed=None, progress=True,
-          prior_weight=PRIOR_WEIGHT):
+def train(loans, num_iterations, lr=0.01, batch_size=10_000, embedding_size=3, device='cpu', seed=None, progress=True):
     """
-    Fit the model to all loans at once with SVI, replacing anything in the pyro
-    param store. Returns the loss at each step.
+    Fit the model with SVI on random batches of loans, replacing anything in the pyro
+    param store. The learning rate falls to a tenth by the end. Returns the loss per
+    loan at each step.
     """
     if seed is not None:
         pyro.set_rng_seed(seed)
     pyro.clear_param_store()
 
-    transition_net = EmbeddingDecoderNet(embedding_size).to(device)
-    svi = pyro.infer.SVI(
-        model=model, guide=guide, optim=pyro.optim.Adam({'lr': lr}), loss=pyro.infer.Trace_ELBO()
-    )
-    batch = {**loan_tensors(loans, device), **outcome_tensors(loans, device)}
+    networks = {name: net(embedding_size).to(device) for name, net in NETWORKS.items()}
+    optim = pyro.optim.ClippedAdam({'lr': lr, 'lrd': 0.1 ** (1 / num_iterations)})
+    svi = pyro.infer.SVI(model=model, guide=guide, optim=optim, loss=pyro.infer.Trace_ELBO())
+    inputs, outcomes = loan_tensors(loans, device), outcome_tensors(loans, device)
+    n = len(loans)
 
     losses = []
-    with tqdm(total=num_iterations, desc='Epochs', disable=not progress) as bar:
+    with tqdm(total=num_iterations, desc='Steps', disable=not progress) as bar:
         for _ in range(num_iterations):
+            rows = torch.randint(n, (batch_size,), device=device) if batch_size < n else slice(None)
             losses.append(svi.step(
-                batch_id=BATCH_ID, embedding_size=embedding_size, transition_net=transition_net,
-                prior_weight=prior_weight, **batch))
+                {k: v[rows] for k, v in inputs.items()}, {k: v[rows] for k, v in outcomes.items()},
+                n_total=n, embedding_size=embedding_size, **networks) / n)
             bar.set_postfix(loss=f'{losses[-1]:.4g}')
             bar.update(1)
     return losses
 
 
-def loan_embeddings():
-    """The trained low-dimensional score of every loan: (n_loans, embedding_size)."""
+def trained_networks():
+    """The trained decoder and encoder, and the embedding size, as arguments for the model and guide."""
     params = pyro.get_param_store()
-    if EMBEDDINGS not in params:
+    if 'decoder$$$linear.weight' not in params:
         raise RuntimeError('No trained parameters: call train() or load_params() first')
-    return params[EMBEDDINGS].detach()
-
-
-def trained_decoder():
-    """The trained network that turns loan embeddings into transition logit offsets."""
-    embeddings, prefix = loan_embeddings(), f'{DECODER}$$$'
-    params = pyro.get_param_store()
-    with torch.random.fork_rng(devices=[]):  # initial weights are overwritten, so don't use up random numbers
-        decoder = EmbeddingDecoderNet(embeddings.shape[1]).to(embeddings.device)
-    decoder.load_state_dict({k.removeprefix(prefix): params[k].detach() for k in params if k.startswith(prefix)})
-    return decoder
+    weight = params['decoder$$$linear.weight']
+    embedding_size = weight.shape[1]
+    networks = {}
+    for name, net in NETWORKS.items():
+        prefix = f'{name}$$$'
+        with torch.random.fork_rng(devices=[]):  # initial weights are overwritten, so don't use up random numbers
+            networks[name] = net(embedding_size).to(weight.device)
+        networks[name].load_state_dict(
+            {k.removeprefix(prefix): params[k].detach() for k in params if k.startswith(prefix)})
+    return {**networks, 'embedding_size': embedding_size}
 
 
 def save_params(path='param_store.pt'):
-    """Save everything needed to simulate: loan embeddings and decoder."""
+    """Save everything needed to predict and reconstruct: the decoder and encoder."""
     pyro.get_param_store().save(path)
 
 
@@ -70,6 +68,6 @@ def load_params(path='param_store.pt', device='cpu'):
     with warnings.catch_warnings():
         warnings.simplefilter('ignore', FutureWarning)  # torch.load's pickle warning, noted above
         pyro.get_param_store().load(path, map_location=torch.device(device))
-    if EMBEDDINGS not in pyro.get_param_store():
+    if 'decoder$$$linear.weight' not in pyro.get_param_store():
         pyro.clear_param_store()
         raise ValueError(f'{path} is from an older version of the model: retrain with 03_model.ipynb')

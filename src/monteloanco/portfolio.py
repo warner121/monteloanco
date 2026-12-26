@@ -30,7 +30,7 @@ class Portfolio:
     Role in the generative model
     ----------------------------
     Given per-loan transition logits theta_i (a deterministic function of the
-    latent logit perturbation alpha_i), the simulator propagates each loan through
+    latent embedding z_i), the simulator propagates each loan through
     its delinquency states and accumulates:
 
       * hidden_states_history  -- latent delinquency-state sequence

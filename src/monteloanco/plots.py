@@ -5,7 +5,7 @@ import pandas as pd
 import seaborn as sns
 from scipy.special import logit
 
-from .simulation import simulate
+from .simulation import reconstruct
 
 
 def interpolate_payments(loan):
@@ -61,15 +61,15 @@ def plot_history_means(portfolio, names, loan):
 
 
 def plot_payments(loans, n_sims=50, device='cpu'):
-    """Simulated states and payments for each loan, next to the interpolated actual payments."""
+    """Reconstructed states and payments for each loan, next to the interpolated actual payments."""
     fig, axes = plt.subplots(len(loans), 3, figsize=(15, 2 * len(loans)), squeeze=False)
     for i, axs in enumerate(axes):
-        histories = simulate(loans.iloc[[i]], n_sims, device).get_histories()
+        histories = reconstruct(loans.iloc[[i]], n_sims, device).get_histories()
         sns.lineplot(histories['hidden_states'].cpu().numpy(), ax=axs[0], palette='colorblind', legend=False)
         sns.lineplot(histories['payments'].cpu().numpy(), ax=axs[1], palette='colorblind', legend=False)
         sns.lineplot(interpolate_payments(loans.iloc[i]), ax=axs[2], legend=False)
         axs[0].set_title(f'Hidden States {i+1}')
-        axs[1].set_title(f'Simulated Payments {i+1}')
+        axs[1].set_title(f'Reconstructed Payments {i+1}')
         axs[2].set_title(f'Actual Payments {i+1}')
         for ax in axs:
             ax.set_ylim(0)

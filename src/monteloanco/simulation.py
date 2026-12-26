@@ -5,51 +5,55 @@ import pyro
 import torch
 from sklearn.metrics import r2_score, root_mean_squared_error
 
-from .data import loan_tensors, observed_outcomes
-from .model import guide, model, observation_std
+from .data import loan_tensors, observed_outcomes, outcome_tensors
+from .likelihood import sample_known_path
+from .model import guide, model, observation_std, scaled
 from .portfolio import STATUSES, Portfolio
-from .training import BATCH_ID, loan_embeddings, trained_decoder
+from .training import trained_networks
+from .transitions import Template, construct_transition_logits
 
 
 @torch.no_grad()
-def simulate(loans, n_sims=1, device='cpu'):
+def predict(loans, n_sims=1, device='cpu'):
     """
-    Simulate each loan `n_sims` times over the months it was observed, from its
-    trained parameters, which are found by row number (`loans.index`). Returns the
-    Portfolio, whose columns are the full set of loans repeated `n_sims` times.
+    Simulate each loan `n_sims` times over its `n_report_d` months from the trained model
+    alone, without looking at its outcomes. Returns the Portfolio, whose columns are the
+    full set of loans repeated `n_sims` times.
     """
-    inputs = dict(
-        batch_id=BATCH_ID,
-        embedding_size=loan_embeddings().shape[1],
-        transition_net=trained_decoder(),
-        **loan_tensors(loans, device, n_sims),
-    )
-    offsets = pyro.poutine.trace(guide).get_trace(**inputs)
-    return pyro.poutine.replay(model, trace=offsets)(**inputs)
+    return model(loan_tensors(loans, device, n_sims), **trained_networks())
 
 
 @torch.no_grad()
-def simulate_prior(loans, n_sims=1, device='cpu'):
+def reconstruct(loans, n_sims=1, device='cpu'):
     """
-    As `simulate`, but from the model before it has seen any outcomes. The global
-    prior scale is drawn once per call, so is shared by all loans and simulations.
+    As `predict`, but sampling only histories that end in each loan's known outcomes, to
+    show what is likely to have happened in each past month. Not a prediction.
     """
-    return model(batch_id=BATCH_ID, transition_net=torch.nn.Identity(), **loan_tensors(loans, device, n_sims))
+    inputs, outcomes = loan_tensors(loans, device, n_sims), outcome_tensors(loans, device, n_sims)
+    networks = trained_networks()
+    logits = construct_transition_logits(networks['decoder'](guide(inputs, outcomes, **networks)))
+    portfolio = Portfolio(**inputs, device=device)
+    for states in sample_known_path(logits, **scaled(inputs, outcomes)):
+        portfolio.step(states)
+    return portfolio
 
 
 @torch.no_grad()
 def simulate_matrix(loans, probs, n_sims=1, device='cpu'):
-    """As `simulate`, but with one given (8, 8) transition matrix for every loan."""
-    tensors = loan_tensors(loans, device, n_sims)
-    del tensors['batch_idx']
-    portfolio = Portfolio(**tensors)
+    """As `predict`, but with one given (8, 8) transition matrix for every loan."""
+    portfolio = Portfolio(**loan_tensors(loans, device, n_sims), device=device)
     for _ in range(portfolio.max_timesteps):
         states = torch.distributions.Categorical(probs.to(device)[portfolio.current_hidden_states]).sample()
         portfolio.step(states)
     return portfolio
 
 
-def simulate_outcomes(loans, simulator=simulate, n_sims=100, device='cpu', max_rows=100_000):
+def simulate_prior(loans, n_sims=1, device='cpu'):
+    """The untrained baseline: the hand-set matrix for every loan."""
+    return simulate_matrix(loans, Template.DEMO_PROBS, n_sims, device)
+
+
+def simulate_outcomes(loans, simulator=predict, n_sims=100, device='cpu', max_rows=100_000):
     """
     Simulate the four outcomes in `observed_outcomes`, with amounts in dollars, working
     in chunks to limit memory. Returns arrays of shape (n_sims, n_loans).

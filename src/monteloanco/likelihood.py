@@ -38,6 +38,16 @@ def status_log_probs(device='cpu'):
     return probs.log().to(device)
 
 
+def state_distributions(probs, n_months):
+    """P(state) at the end of months 0 to `n_months`, starting up to date: (n_loans, n_months + 1, 8)."""
+    state = torch.zeros(len(probs), 1, 8, device=probs.device)
+    state[:, 0, 1] = 1.
+    states = [state]
+    for _ in range(n_months):
+        states.append(states[-1] @ probs)
+    return torch.cat(states, 1)
+
+
 def last_payment_paths(logits, loan_amnt, installments, int_rate, num_timesteps, last_pymnt_month):
     """
     Every way each loan could have made its last payment in `last_pymnt_month`, by the
@@ -53,12 +63,7 @@ def last_payment_paths(logits, loan_amnt, installments, int_rate, num_timesteps,
     new = torch.arange(8, device=device).view(1, 1, 8)
 
     # distribution over states in the month before the last payment
-    state = torch.zeros(n, 1, 8, device=device)
-    state[:, 0, 1] = 1.
-    states = [state]
-    for _ in range(int(month.max()) - 1):
-        states.append(states[-1] @ probs)
-    before = torch.cat(states, 1)[torch.arange(n, device=device), month - 1]
+    before = state_distributions(probs, int(month.max()) - 1)[torch.arange(n, device=device), month - 1]
 
     # what had been paid by then, and what is owed in the month of the last payment
     n_paid = month.view(n, 1, 1) - old
@@ -95,9 +100,12 @@ def log_roll_from_start(rolls, num_timesteps):
     return rolls.gather(1, (1 + num_timesteps).clamp(max=7).unsqueeze(1)).squeeze(1)
 
 
-def outcome_log_prob(logits, loan_amnt, installments, int_rate, num_timesteps,
-                     total_pre_chargeoff, last_pymnt_amnt, last_pymnt_month, status, amount_std):
-    """Log probability of each loan's four outcomes given its transition logits: (n_loans,)."""
+def outcome_log_joint(logits, loan_amnt, installments, int_rate, num_timesteps,
+                      total_pre_chargeoff, last_pymnt_amnt, last_pymnt_month, status, amount_std):
+    """
+    Log probability of each loan's four outcomes together with each pair of states before
+    and after its last payment, and the final state of each: both (n_loans, 8, 8).
+    """
     log_path, total, last, final = last_payment_paths(
         logits, loan_amnt, installments, int_rate, num_timesteps, last_pymnt_month)
     std = amount_std.view(-1, 1, 1)
@@ -107,4 +115,40 @@ def outcome_log_prob(logits, loan_amnt, installments, int_rate, num_timesteps,
         + dist.Normal(total, std).log_prob(total_pre_chargeoff.float().view(-1, 1, 1))
         + dist.Normal(last, std).log_prob(last_pymnt_amnt.float().view(-1, 1, 1))
     )
-    return log_joint.flatten(1).logsumexp(1)
+    return log_joint, final
+
+
+def outcome_log_prob(logits, **loans_and_outcomes):
+    """Log probability of each loan's four outcomes given its transition logits: (n_loans,)."""
+    return outcome_log_joint(logits, **loans_and_outcomes)[0].flatten(1).logsumexp(1)
+
+
+def sample_known_path(logits, **loans_and_outcomes):
+    """
+    Sample each loan's states in months 1 to T from every path that ends in its known
+    outcomes, (T, n_loans), where T is the longest of `num_timesteps`.
+
+    The states around the last payment are drawn first, then earlier months backwards
+    from there. Later months are fixed: settled, or one state worse each month.
+    """
+    n, device = len(logits), logits.device
+    log_joint, final = outcome_log_joint(logits, **loans_and_outcomes)
+    pair = dist.Categorical(logits=log_joint.flatten(1)).sample()
+    old, new = pair // 8, pair % 8
+    loan = torch.arange(n, device=device)
+    settled = final[loan, old, new] == 0
+    month = loans_and_outcomes['last_pymnt_month']
+
+    probs = torch.softmax(logits, -1)
+    n_months = int(loans_and_outcomes['num_timesteps'].max())
+    forward = state_distributions(probs, max(int(month.max()) - 1, 0))
+    path = torch.empty(n_months + 1, n, dtype=torch.long, device=device)
+    for t in range(n_months, 0, -1):
+        after = torch.where(settled, 0, (new + t - month).clamp(max=7))
+        state = torch.where(t >= month, after, old)
+        earlier = t < month - 1
+        if earlier.any():
+            weights = forward[earlier, t] * probs[loan[earlier], :, path[t + 1][earlier]]
+            state[earlier] = dist.Categorical(probs=weights).sample()
+        path[t] = state
+    return path[1:]

@@ -1,6 +1,5 @@
 import torch
 import torch.nn as nn
-from pyro.nn import PyroModule
 
 
 class Template:
@@ -14,16 +13,13 @@ class Template:
     MASK
         Boolean (8, 8) tensor encoding structurally forbidden transitions -- e.g. a
         loan cannot jump from current directly to DPD-90 in one period.  Forbidden
-        entries are clamped to -inf in logit space, ensuring the Categorical
-        likelihood assigns them exactly zero probability regardless of the sampled
-        logit perturbations alpha_i.
+        entries are clamped to -inf in logit space, so they have exactly zero
+        probability whatever a loan's offsets.
 
     DEMO_PROBS / DEMO_LOGITS
-        The fixed prior mean for transition probabilities, elicited from domain
-        knowledge.  DEMO_LOGITS = log(DEMO_PROBS) after masking, and serves as the
-        baseline around which per-loan logit perturbations alpha_i are centred.
-        Neither tensor is a learnable parameter -- they are fixed constants that
-        anchor the generative model to expert belief.
+        Transition probabilities set by hand from domain knowledge, and their logs after
+        masking. Training starts from here, and learns offsets for the portfolio and
+        for each loan. Neither tensor is a learnable parameter.
     """
 
     MASK = torch.tensor([
@@ -60,64 +56,30 @@ class Template:
         return logits.masked_fill(Template.MASK.to(logits.device), float("-inf"))
 
 
-class EmbeddingDecoderNet(PyroModule):
+class EmbeddingDecoderNet(nn.Module):
     """
-    Decode a low-dimensional per-loan embedding into an (8, 8) logit-offset matrix.
+    Decode each loan's embedding into (8, 8) offsets, added to DEMO_LOGITS.
 
-    A single linear layer maps (batch_size, embedding_size) -> (batch_size, 64),
-    which is reshaped to (batch_size, 8, 8).  The output is an *additive offset*
-    in logit space: it is added to DEMO_LOGITS inside construct_transition_logits,
-    not passed through softmax itself.
+    The layer is linear, and embeddings average 0 before anything is known about a loan,
+    so its bias is the portfolio's average offset and its weights are how loans differ.
     """
 
     def __init__(self, embedding_size: int):
         super().__init__()
         self.linear = nn.Linear(embedding_size, 64)   # 64 = 8 * 8
+        nn.init.normal_(self.linear.weight, std=0.1)  # start with every loan near DEMO_LOGITS
+        nn.init.zeros_(self.linear.bias)
 
     def forward(self, embeddings: torch.Tensor) -> torch.Tensor:
-        """
-        Parameters
-        ----------
-        embeddings : (batch_size, embedding_size)
-
-        Returns
-        -------
-        offsets : (batch_size, 8, 8)  -- additive logit offsets, unmasked.
-        """
+        """(n_loans, embedding_size) -> (n_loans, 8, 8) logit offsets, unmasked."""
         return self.linear(embeddings).reshape(-1, 8, 8)
 
 
-# Fixed prior mean for per-loan transition logits, derived from domain knowledge.
-# DEMO_LOGITS is the baseline around which per-loan logit perturbations alpha_i
-# are centred.  It is never modified during inference.
+# The hand-set matrix every offset is added to. It is never trained: the decoder's bias
+# learns how the portfolio's average differs from it.
 Template.DEMO_LOGITS = Template.probs_to_logits(Template.DEMO_PROBS)
 
 
-def construct_transition_logits(per_loan_logit_offsets: torch.Tensor, device: str):
-    """
-    Construct per-loan transition logit matrices as:
-
-        theta_i  =  mask( DEMO_LOGITS + alpha_i )
-
-    where DEMO_LOGITS is the fixed (8, 8) domain-knowledge baseline (prior mean
-    for transition logits) and alpha_i are the sampled per-loan logit perturbations.
-    This is a deterministic operation -- no random variables are introduced here.
-
-    Parameters
-    ----------
-    per_loan_logit_offsets : (batch_size, 8, 8)
-        Per-loan logit perturbations alpha_i sampled from Normal(0, sigma_i).
-    device : str
-        Torch device string; DEMO_LOGITS is moved here if necessary.
-
-    Returns
-    -------
-    transition_logits : (batch_size, 8, 8)
-        Structurally masked per-loan transition logits theta_i, ready to
-        parameterise a Categorical distribution over next delinquency states.
-    """
-    # DEMO_LOGITS: fixed (8, 8) prior mean for transition logits -- never trained.
-    prior_mean_logits = Template.DEMO_LOGITS.to(device)
-    return Template.apply_mask(
-        prior_mean_logits.unsqueeze(0) + per_loan_logit_offsets
-    )   # (batch_size, 8, 8)
+def construct_transition_logits(offsets: torch.Tensor):
+    """Each loan's transition logits, (n_loans, 8, 8): DEMO_LOGITS plus its offsets, masked."""
+    return Template.apply_mask(Template.DEMO_LOGITS.to(offsets.device) + offsets)

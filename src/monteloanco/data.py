@@ -49,29 +49,23 @@ def prepare_snapshot(df):
 
 
 def load_loans(path='training.jsonl.gz'):
-    """
-    Load a loan sample. The row number identifies each loan's trained parameters.
-    """
-    df = pd.read_json(path, lines=True)
-    pd.testing.assert_index_equal(df.index, pd.RangeIndex(0, len(df)))
-    return df
+    """Load a loan sample."""
+    return pd.read_json(path, lines=True)
 
 
 def loan_tensors(loans, device='cpu', n_sims=1):
     """
-    Convert loans to the keyword arguments shared by the model and guide. With
-    `n_sims` the whole set of loans is repeated that many times, back to back.
+    What is known about loans at origination, plus how many months to simulate, as tensors.
+    With `n_sims` the whole set of loans is repeated that many times, back to back.
     """
     def column(name):
         return torch.tensor(loans[name].values).repeat(n_sims).to(device)
 
     return dict(
-        batch_idx=torch.tensor(loans.index.values).repeat(n_sims).to(device),
         installments=column('installment'),
         loan_amnt=column('loan_amnt'),
         int_rate=column('int_rate'),
         num_timesteps=column('n_report_d'),
-        device=device,
     )
 
 
@@ -93,6 +87,7 @@ def observed_outcomes(loans):
     })
 
 
-def outcome_tensors(loans, device='cpu'):
-    """`observed_outcomes` as keyword arguments for the model."""
-    return {name: torch.tensor(values.values).to(device) for name, values in observed_outcomes(loans).items()}
+def outcome_tensors(loans, device='cpu', n_sims=1):
+    """`observed_outcomes` as tensors, repeated as in `loan_tensors`."""
+    return {name: torch.tensor(values.values).repeat(n_sims).to(device)
+            for name, values in observed_outcomes(loans).items()}

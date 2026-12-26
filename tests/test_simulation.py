@@ -5,47 +5,69 @@ import pytest
 import torch
 
 from monteloanco import Template
+from monteloanco.data import observed_outcomes
 from monteloanco.likelihood import last_payment_paths
 from monteloanco.portfolio import STATE_STATUS, STATUSES
+from monteloanco.scoring import loan_embeddings
 from monteloanco.simulation import simulate_matrix, simulated_profit
 
 OUTCOMES = ['total_pre_chargeoff', 'last_pymnt_amnt']
 
 
 @pytest.mark.parametrize('outcome, tolerance', [('total_pre_chargeoff', 0.05), ('last_pymnt_amnt', 0.10)])
-def test_portfolio_total(run, outcome, tolerance):
-    assert run.comparison.ratio[outcome] == pytest.approx(1, abs=tolerance)
+def test_portfolio_total(predicted, outcome, tolerance):
+    assert predicted.comparison.ratio[outcome] == pytest.approx(1, abs=tolerance)
 
 
 @pytest.mark.parametrize('outcome', OUTCOMES + ['last_pymnt_month'])
-def test_loan_error_beats_prior(run, outcome):
-    assert run.comparison.rmse[outcome] < 0.95 * run.prior.rmse[outcome]
+def test_loan_error_beats_prior(predicted, prior, outcome):
+    assert predicted.comparison.rmse[outcome] < 0.95 * prior.comparison.rmse[outcome]
 
 
 @pytest.mark.parametrize('outcome', OUTCOMES)
-def test_loan_interval_coverage(run, outcome):
+def test_loan_interval_coverage(predicted, outcome):
     """The central 90% of simulations should contain the actual value for about 90% of loans."""
-    assert 0.85 <= run.comparison.coverage[outcome] <= 0.95
+    assert 0.85 <= predicted.comparison.coverage[outcome] <= 0.95
 
 
-def test_status_shares(run):
+def test_status_shares(predicted):
     """The share of loans in each status at the end of the observed months, to within 3 points."""
-    error = run.status.simulated - run.status.actual
+    error = predicted.status.simulated - predicted.status.actual
     assert error.abs().max() < 0.03, f'error by status: {error.round(3).to_dict()}'
 
 
-def test_profit_by_band(run):
+def test_profit_by_band(predicted):
     """
     Rank loans by simulated return, split them into 5 bands, and compare each band's
     simulated with actual profit, to within 5% of the amount lent. (Profit overall
     differs from total payments only by the fixed amount lent, so is covered above.)
     """
-    lent = run.loans.loan_amnt
-    simulated = pd.Series(simulated_profit(run.loans, run.outcomes).mean(0), index=run.loans.index)
-    actual = run.loans.total_pre_chargeoff - lent
+    lent = predicted.loans.loan_amnt
+    simulated = pd.Series(simulated_profit(predicted.loans, predicted.outcomes).mean(0), index=lent.index)
+    actual = predicted.loans.total_pre_chargeoff - lent
     band = pd.qcut(simulated / lent, 5, labels=False)
     error = (simulated - actual).groupby(band).sum() / lent.groupby(band).sum()
     assert error.abs().max() < 0.05, f'error by band: {error.round(3).tolist()}'
+
+
+def test_reconstruction_ends_as_known(reconstructed):
+    """Reconstructed histories should end in each loan's known month, status and total paid."""
+    actual = observed_outcomes(reconstructed.loans)
+    assert (reconstructed.outcomes['last_pymnt_month'] == actual.last_pymnt_month.values).mean() > 0.99
+    assert reconstructed.status.matched[['Paid off', 'Charged off']].min() > 0.95
+    assert reconstructed.comparison.ratio.total_pre_chargeoff == pytest.approx(1, abs=0.01)
+
+
+def test_young_loans_stay_near_prior(trained):
+    """
+    A loan that is current after 3 months or less says little, so its embedding should stay
+    near the prior (mean 0), and nearer than those of loans that were charged off.
+    """
+    embeddings = loan_embeddings(trained.loans).norm(dim=1).numpy()
+    young = (trained.loans.n_report_d <= 3) & (trained.loans.loan_status == 'Current')
+    charged_off = trained.loans.loan_status == 'Charged Off'
+    assert np.median(embeddings[young]) < 0.5
+    assert np.median(embeddings[young]) < np.median(embeddings[charged_off])
 
 
 def test_cashflows_are_consistent(sample):
