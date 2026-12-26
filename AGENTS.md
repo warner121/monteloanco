@@ -2,7 +2,7 @@
 
 **Goal:** represent each loan by a transition matrix, not a 1D credit score, so that simulating it reproduces long-term repayment and gives dollar profit with uncertainty.
 
-**Now:** one Pyro model that predicts from interest rate and term (step 2 of the four below). It is trained on the 39,492 loans of our 100,000 sample issued before 2016, and checked on the 60,508 issued since.
+**Now:** one Pyro model that predicts from interest rate and term (step 2 of the six below). It is trained on the 39,492 loans of our 100,000 sample issued before 2016, and checked on the 60,508 issued since.
 
 ## Design
 One model covers reconstructing history, scoring applications and projecting the portfolio:
@@ -29,8 +29,10 @@ The age effect changes an up-to-date loan's chances of paying off and of falling
 Each should beat the last on the temporal holdout.
 1. **No inputs (done).** Learns the portfolio's average matrix.
 2. **Interest rate and term, and the age effect (done).**
-3. **Full credit file.** Add the fields to `LOAN_COLUMNS` and `FEATURES` in `data.py`, and rerun `01_dataprep`. Beat step 2, and sub-grade's AUC of 0.677 for charge-offs among 2016 loans. Use only fields known at origination.
-4. **Project.** Simulate the holdout to the snapshot and compare with actuals, then carry on past it.
+3. **Sub-grade and loan terms (next).** Add sub-grade and amount to `FEATURES`. Sub-grade is a good enough proxy for credit quality for now, so the full credit file can wait.
+4. **Project existing loans to maturity (next).** Start from each loan's current status and balance, using the guide's embedding, and carry on to the end of the term. Check it by projecting from an earlier date, as the snapshot has no later outcomes to compare with.
+5. **Simulate new loans to maturity** from their inputs alone (sub-grade, amount, rate, term).
+6. **Full credit file (later).** Beat step 3, and sub-grade's AUC of 0.677 for charge-offs among 2016 loans. Use only fields known at origination.
 
 Lending Club's grade and interest rate are allowed as inputs, as the first aim is to forecast profit on loans already priced. `train(features=...)` can leave them out, for a scorecard that approves or prices loans itself.
 
