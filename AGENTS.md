@@ -30,7 +30,7 @@ Each should beat the last on the temporal holdout.
 1. **No inputs (done).** Learns the portfolio's average matrix.
 2. **Interest rate and term, and the age effect (done).**
 3. **Sub-grade and loan terms (next).** Add sub-grade and amount to `FEATURES`. Sub-grade is a good enough proxy for credit quality for now, so the full credit file can wait.
-4. **Project existing loans to maturity (next).** Start from each loan's current status and balance, using the guide's embedding, and carry on to the end of the term. Check it by projecting from an earlier date, as the snapshot has no later outcomes to compare with.
+4. **Project existing loans to maturity (next).** Start from each loan's current status and balance, using the guide's embedding, and carry on to the end of the term. The snapshot has no later outcomes, so check projected payoff and charge-off rates at each age against older loans of the same term and sub-grade that have already reached that age. Don't test by projecting from a reconstructed earlier status, as that already contains the outcome.
 5. **Simulate new loans to maturity** from their inputs alone (sub-grade, amount, rate, term).
 6. **Full credit file (later).** Beat step 3, and sub-grade's AUC of 0.677 for charge-offs among 2016 loans. Use only fields known at origination.
 
