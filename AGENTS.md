@@ -12,7 +12,7 @@ One model covers reconstructing history, scoring applications and projecting the
 z       ~ Normal(f(origination data), 1)    # 3 numbers per loan. f is the scorecard, a small network
 matrix  = hand-set matrix + decoder(z)      # decoder shared by all loans
 age effect = average curve + shift(z)    # high-risk loans fall into arrears sooner
-shared by all loans: lump sums, good and bad times by calendar quarter
+shared by all loans: lump sums, good and bad times by calendar quarter, and by quarter of issue
 outcomes ~ likelihood(matrix, shared effects)    # sums over paths, samples none
 guide:  q(z | origination data, outcomes)   # one network shared by all loans
 ```
@@ -22,6 +22,10 @@ The age effect changes an up-to-date loan's chances of paying off and of falling
 **Lump sums:** each loan has a small monthly chance (about 0.3%) of repaying a random share of its balance ahead of schedule, once. Normal installments then carry on, but it is about 10 times as likely to pay off in any later month, so many payoffs come in two steps. About 5% of open loans and 16% of early payoffs had done this.
 
 **Good and bad times:** offsets by quarter to the same two chances as the age effect, following an AR(1) process. Quarters to the snapshot are learned, and later ones are drawn at random. Every loan in a simulation shares one draw, which is what gives portfolio totals a realistic range.
+
+**Good and bad vintages:** a second offset to arrears, by the quarter a loan was issued, also AR(1). Loans issued in 2018 stopped paying at about 1.3 times the rate of 2015-17 loans of the same sub-grade, term and age, in every grade, while older loans behaved normally in the same months. Trained only on earlier loans, the model can't know this, so `predict` draws it at random, which widens the range. Trained on every loan, it finds 2018 loans 1.2 to 1.3 times worse than 2015-17.
+
+**Two sets of weights:** `param_store.pt` is trained on loans issued before `HOLDOUT_START`, and is the only one that may be tested on later loans. `forecast_params.pt` is trained on every loan, for projecting existing loans.
 
 | Question | Use |
 |---|---|
@@ -77,7 +81,7 @@ These matter for young loans. Getting them wrong hardly shows on mature ones.
 - Loans are charged off after 5 months without a payment, which is state 6, where they stay.
 - About 6% of Current loans last paid the month before the snapshot. That payment is still to post, not missed, so `prepare_snapshot` ends what is known about them a month earlier.
 - The snapshot month, March 2019, is only partly recorded and shows about 40-50% of the usual payoffs. `CalendarNet.snapshot_effect` learns this, and it is not carried into forecasts.
-- Arrears jump in the first quarter of 2019 in every version trained. Most likely this is because late loans that may recover can only be seen then. The jump is also part of `snapshot_effect`. Carried forward, it added 3-4 points to projected charge-offs.
+- Arrears jump in the first quarter of 2019 in every version trained. Most likely this is because late loans that may recover can only be seen then. The jump is also part of `snapshot_effect`, and grows with loan age: with one size for all ages it hid how much worse 2018 loans were. Carried forward, it added 3-4 points to projected charge-offs.
 - About 0.13% of loans have a rate that doesn't match their installment, mostly after a modification. A few are impossible under the payment rules, so `UNEXPLAINED` allows 1 loan in 1,000 to follow other rules.
 
 ## Baseline (26 December 2026, 21,864 sample loans issued in 2018, 3 to 14 months old)

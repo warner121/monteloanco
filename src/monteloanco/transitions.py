@@ -133,54 +133,81 @@ class LumpSumNet(nn.Module):
         return torch.distributions.Beta(*self.log_shape.exp())
 
 
-class CalendarNet(nn.Module):
+class QuarterlyEffectNet(nn.Module):
     """
-    Good and bad times shared by all loans: offsets by calendar quarter to the same two
-    chances as AgeEffectNet. They follow an AR(1) process, so persist but return to 0.
+    Offsets by calendar quarter to one or more chances, shared by all loans. They follow an
+    AR(1) process, so persist but return to 0.
 
-    Quarters up to the snapshot are learned from every loan paying at the time, as a mean
-    and spread. Later quarters are drawn from the process.
-
-    The snapshot was taken before its last month was fully recorded, so that month shows about
-    half the usual payoffs. Arrears jump in its last quarter, most likely because that is the
-    only time loans that are late but may recover can be seen. `snapshot_effect` allows for
-    both, so they aren't mistaken for a change in conditions and carried into forecasts.
+    Quarters seen in training are learned, as a mean and spread. Later ones are drawn from
+    the process.
     """
 
-    def __init__(self, n_quarters: int):
+    def __init__(self, n_quarters: int, n_chances: int):
         super().__init__()
-        self.log_sd = nn.Parameter(torch.full((2,), 0.2).log())
-        self.logit_persistence = nn.Parameter(torch.full((2,), 2.))
-        self.mean = nn.Parameter(torch.zeros(n_quarters, 2))
-        self.snapshot_effect = nn.Parameter(torch.zeros(2))  # payoffs, arrears
-        self.log_spread = nn.Parameter(torch.full((n_quarters, 2), 0.1).log())
+        self.log_sd = nn.Parameter(torch.full((n_chances,), 0.2).log())
+        self.logit_persistence = nn.Parameter(torch.full((n_chances,), 2.))
+        self.mean = nn.Parameter(torch.zeros(n_quarters, n_chances))
+        self.log_spread = nn.Parameter(torch.full((n_quarters, n_chances), 0.1).log())
 
     def covariance(self):
-        """Prior covariance of the learned quarters, for each of the two chances: (2, n_quarters, n_quarters)."""
+        """Prior covariance of the learned quarters, for each chance: (n_chances, n_quarters, n_quarters)."""
         quarter = torch.arange(len(self.mean), device=self.mean.device).float()
         apart = (quarter.unsqueeze(0) - quarter.unsqueeze(1)).abs()
-        variance = (2 * self.log_sd).exp().view(2, 1, 1)
-        correlation = torch.sigmoid(self.logit_persistence).view(2, 1, 1) ** apart
+        variance = (2 * self.log_sd).exp().view(-1, 1, 1)
+        correlation = torch.sigmoid(self.logit_persistence).view(-1, 1, 1) ** apart
         return variance * (correlation + 1e-4 * torch.eye(len(quarter), device=quarter.device))
 
-    def sample_paths(self, n_paths, n_quarters, recession=None):
-        """
-        Independent draws of the offsets in every quarter from the first: (n_paths, n_quarters, 2).
-        `recession`, (multiple, quarters), multiplies the odds of falling into arrears by
-        `multiple` in each of the first `quarters` after the snapshot, on top of the random draws.
-        """
+    def sample_paths(self, n_paths, n_quarters):
+        """Independent draws of the offsets in every quarter from the first: (n_paths, n_quarters, n_chances)."""
         known = self.mean + self.log_spread.exp() * torch.randn(n_paths, *self.mean.shape, device=self.mean.device)
         persistence, sd = torch.sigmoid(self.logit_persistence), self.log_sd.exp()
         path = list(known.unbind(1))
         while len(path) < n_quarters:
             shock = sd * (1 - persistence ** 2).sqrt() * torch.randn_like(path[-1])
             path.append(persistence * path[-1] + shock)
-        paths = torch.stack(path, 1)
+        return torch.stack(path, 1)
+
+
+class CalendarNet(QuarterlyEffectNet):
+    """
+    Good and bad times: offsets by the quarter a payment is due in, to the same two chances
+    as AgeEffectNet.
+
+    The snapshot was taken before its last month was fully recorded, so that month shows about
+    half the usual payoffs. Arrears jump in its last quarter, most likely because that is the
+    only time loans that are late but may recover can be seen. `snapshot_effect` allows for
+    both, so they aren't mistaken for a change in conditions and carried into forecasts. The
+    jump in arrears depends on loan age, as it is smaller for young loans.
+    """
+
+    def __init__(self, n_quarters: int):
+        super().__init__(n_quarters, 2)
+        self.snapshot_effect = nn.Parameter(torch.zeros(3))  # payoffs, arrears at 12 months old, arrears per year older
+
+    def sample_paths(self, n_paths, n_quarters, recession=None):
+        """
+        As in QuarterlyEffectNet. `recession`, (multiple, quarters), multiplies the odds of
+        falling into arrears by `multiple` in each of the first `quarters` after the snapshot,
+        on top of the random draws.
+        """
+        paths = super().sample_paths(n_paths, n_quarters)
         if recession is not None:
             multiple, quarters = recession
             first = len(self.mean)
             paths[:, first:first + quarters, 1] += math.log(multiple)
         return paths
+
+
+class VintageNet(QuarterlyEffectNet):
+    """
+    Good and bad vintages: offsets by the quarter a loan was issued in, to its chance of falling
+    into arrears in every month. Loans issued in 2018 went bad about 1.3 times as fast as
+    those of the same sub-grade, term and age issued in 2015-17, while older loans did not.
+    For quarters after training it is unknown, so predictions draw it at random.
+    """
+
+    def __init__(self, n_quarters: int):
+        super().__init__(n_quarters, 1)
 
 
 # The hand-set matrix every offset is added to. It is never trained: the decoder's bias

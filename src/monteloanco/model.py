@@ -33,7 +33,8 @@ from .transitions import construct_transition_logits
 #   h_{i,t}  ~  Categorical( softmax(theta_i[h_{i,t-1}, :] + age_{i,t}) )    t = 1 ... T_i
 #
 #     age_{i,t} is an average curve shared by all loans, shifted by z_i, plus a shared offset
-#     for the calendar quarter that follows an AR(1) process. It applies only to loans that are up to date, and
+#     for the calendar quarter, and one for the quarter of issue, that each follow an AR(1)
+#     process. It applies only to loans that are up to date, and
 #     changes their chances of paying off and of falling into arrears with loan age.
 #
 # Level 4 -- lump sums, at most one per loan, paid only if up to date that month:
@@ -132,21 +133,25 @@ def lump_sum_share(lump_sums):
     return dist.Beta(*lump_sums.log_shape.exp())
 
 
-def monthly_offsets(age_effect, calendar, snapshot_effect, loans, n_months, embeddings):
+def monthly_offsets(age_effect, calendar, snapshot_effect, loans, n_months, embeddings, vintages):
     """
     Offsets to row 1 of each loan's matrix in months 0 to `n_months`, (n_loans, n_months + 1, 7),
     from its age and embedding and the calendar quarter, plus `snapshot_effect`: on payoffs in the
     month of the snapshot, and on arrears in its quarter.
-    `calendar` is (n_paths, n_quarters, 2), where
-    the loans are the same set repeated once for each path.
+    `calendar` is (n_paths, n_quarters, 2) and `vintages`, by quarter of issue, is
+    (n_paths, n_quarters, 1). The loans are the same set repeated once for each path.
     """
     offsets = age_effect(loans['term'], n_months, embeddings)
     n, device = len(offsets), offsets.device
     path = torch.arange(n, device=device) // (n // len(calendar))
     month = loans['issue_month'].unsqueeze(1) + torch.arange(n_months + 1, device=device)
+    years_past_first = torch.arange(n_months + 1, device=device) / 12 - 1
     shared = torch.zeros_like(offsets)
     shared[:, :, age_effect.COLUMNS] = calendar[path.unsqueeze(1), (month // 3).clamp(max=calendar.shape[1] - 1)] \
-        + torch.stack([month == SNAPSHOT_MONTH, (month <= SNAPSHOT_MONTH) & (month > SNAPSHOT_MONTH - 3)], 2) * snapshot_effect
+        + torch.stack([
+            (month == SNAPSHOT_MONTH) * snapshot_effect[0],
+            ((month <= SNAPSHOT_MONTH) & (month > SNAPSHOT_MONTH - 3)) * (snapshot_effect[1] + snapshot_effect[2] * years_past_first)], 2)
+    shared[:, :, 2] = shared[:, :, 2] + vintages[path, loans['issue_month'] // 3]
     return offsets + shared
 
 
@@ -156,7 +161,12 @@ def quarters_needed(loans, start=None):
     return int(months.max()) // 3 + 1
 
 
-def model(loans, x, outcomes=None, *, decoder, scorecard, age_effect, lump_sums, calendar, encoder=None, n_total=None,
+def quarters_issued(loans):
+    """Number of calendar quarters, from the first, in which these loans were issued."""
+    return int(loans['issue_month'].max()) // 3 + 1
+
+
+def model(loans, x, outcomes=None, *, decoder, scorecard, age_effect, lump_sums, calendar, vintages, encoder=None, n_total=None,
           scaling_factor=1_000_000, start=None, n_sims=1, recession=None):
     """
     Generative model for a batch of loans, as set out above. `loans`, `x` and
@@ -184,8 +194,12 @@ def model(loans, x, outcomes=None, *, decoder, scorecard, age_effect, lump_sums,
         pyro.module('calendar', calendar)
         path = pyro.sample('calendar_path', dist.MultivariateNormal(
             torch.zeros(2, len(calendar.mean), device=device), calendar.covariance()).to_event(1)).T.unsqueeze(0)
+        pyro.module('vintages', vintages)
+        vintage_path = pyro.sample('vintage_path', dist.MultivariateNormal(
+            torch.zeros(1, len(vintages.mean), device=device), vintages.covariance()).to_event(1)).T.unsqueeze(0)
     else:
         path = calendar.sample_paths(n_sims, quarters_needed(loans, start), recession)
+        vintage_path = vintages.sample_paths(n_sims, quarters_issued(loans))
     if scorecard.net:
         pyro.module('scorecard', scorecard)
 
@@ -193,7 +207,7 @@ def model(loans, x, outcomes=None, *, decoder, scorecard, age_effect, lump_sums,
         embeddings = pyro.sample('z', dist.Normal(scorecard(x), 1.).to_event(1))
         logits = construct_transition_logits(decoder(embeddings))
         age_offsets = monthly_offsets(
-            age_effect, path, calendar.snapshot_effect, loans, int((months + num_timesteps).max()), embeddings)
+            age_effect, path, calendar.snapshot_effect, loans, int((months + num_timesteps).max()), embeddings, vintage_path)
 
         if outcomes is not None:
             pyro.factor('outcomes', outcome_log_prob(
@@ -215,7 +229,7 @@ def model(loans, x, outcomes=None, *, decoder, scorecard, age_effect, lump_sums,
     return portfolio
 
 
-def guide(loans, x, outcomes, *, encoder, scorecard, decoder=None, age_effect=None, lump_sums=None, calendar=None, n_total=None, scaling_factor=1_000_000):
+def guide(loans, x, outcomes, *, encoder, scorecard, decoder=None, age_effect=None, lump_sums=None, calendar=None, vintages=None, n_total=None, scaling_factor=1_000_000):
     """Approximate posterior of each loan's embedding given its data and outcomes. Returns a sample of it."""
     batch_size, device = len(loans['num_timesteps']), loans['num_timesteps'].device
     pyro.module('encoder', encoder)
@@ -224,6 +238,9 @@ def guide(loans, x, outcomes, *, encoder, scorecard, decoder=None, age_effect=No
     if calendar is not None:
         pyro.module('calendar', calendar)
         pyro.sample('calendar_path', dist.Normal(calendar.mean.T, calendar.log_spread.exp().T).to_event(2))
+    if vintages is not None:
+        pyro.module('vintages', vintages)
+        pyro.sample('vintage_path', dist.Normal(vintages.mean.T, vintages.log_spread.exp().T).to_event(2))
     shift, std = encoder(x, **loans, **outcomes)
     with pyro.plate('loans', n_total or batch_size, subsample=torch.arange(batch_size, device=device), dim=-1):
         return pyro.sample('z', dist.Normal(scorecard(x) + shift, std).to_event(1))

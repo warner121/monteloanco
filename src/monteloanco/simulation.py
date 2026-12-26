@@ -7,7 +7,7 @@ from sklearn.metrics import r2_score, root_mean_squared_error
 
 from .data import loan_tensors, observed_outcomes, origination_tensor, outcome_tensors
 from .likelihood import sample_known_path
-from .model import guide, model, monthly_offsets, observation_std, quarters_needed, scaled
+from .model import guide, model, monthly_offsets, observation_std, quarters_issued, quarters_needed, scaled
 from .portfolio import CHARGED_OFF, STATE_STATUS, STATUSES, Portfolio
 from .training import trained_features, trained_networks
 from .transitions import Template, construct_transition_logits
@@ -26,7 +26,8 @@ def predict(loans, n_sims=1, device='cpu'):
 
 def _known_offsets(networks, inputs, embeddings, n_sims):
     path = networks['calendar'].sample_paths(n_sims, quarters_needed(inputs))
-    return monthly_offsets(networks['age_effect'], path, networks['calendar'].snapshot_effect, inputs, int(inputs['num_timesteps'].max()), embeddings)
+    vintages = networks['vintages'].sample_paths(n_sims, quarters_issued(inputs))
+    return monthly_offsets(networks['age_effect'], path, networks['calendar'].snapshot_effect, inputs, int(inputs['num_timesteps'].max()), embeddings, vintages)
 
 
 @torch.no_grad()
