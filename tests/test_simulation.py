@@ -5,11 +5,12 @@ import pytest
 import torch
 
 from monteloanco import Template
-from monteloanco.data import observed_outcomes
+from monteloanco.data import loan_tensors, observed_outcomes
 from monteloanco.likelihood import last_payment_paths
-from monteloanco.portfolio import STATE_STATUS, STATUSES
-from monteloanco.scoring import default_probability, loan_embeddings, transition_probs
-from monteloanco.simulation import simulate_matrix, simulated_profit
+from monteloanco.portfolio import STATE_STATUS, STATUSES, Portfolio
+from monteloanco.scoring import default_probability, loan_embeddings
+from monteloanco.simulation import event_rates_by_age, simulate_matrix, simulated_profit
+from monteloanco.transitions import AgeEffectNet
 
 OUTCOMES = ['total_pre_chargeoff', 'last_pymnt_amnt']
 
@@ -55,13 +56,21 @@ def test_charge_offs_by_risk_band(predicted):
     Rank loans by their predicted 12-month default probability, split them into 5 bands,
     and compare simulated with actual charge-offs in each, to within 3 points.
     """
-    score = default_probability(transition_probs(predicted.loans)).numpy()
+    score = default_probability(predicted.loans).numpy()
     band = pd.qcut(pd.Series(score).rank(method='first'), 5, labels=False)
     simulated = pd.Series((predicted.outcomes['status'] == 4).mean(0)).groupby(band).mean()
     actual = pd.Series(observed_outcomes(predicted.loans).status.values == 4).groupby(band).mean()
     table = pd.DataFrame({'simulated': simulated, 'actual': actual}).round(3)
     print(f'\ncharge-offs by risk band\n{table.to_string()}')
     assert (simulated - actual).abs().max() < 0.03, table.to_dict('list')
+
+
+@pytest.mark.parametrize('status', ['Paid off', 'Charged off'])
+def test_rates_by_age(predicted, status):
+    """Monthly payoff and charge-off rates at each range of loan ages, to within 25%."""
+    rates = event_rates_by_age(predicted.loans, predicted.outcomes, STATUSES.index(status))
+    print(f'\n{status}, monthly rate by age\n{rates.round(4).to_string()}')
+    assert (rates.simulated / rates.actual - 1).abs().max() < 0.25, rates.round(4).to_dict('list')
 
 
 def test_reconstruction_ends_as_known(reconstructed):
@@ -116,12 +125,22 @@ def test_cashflows_are_consistent(sample):
 def test_likelihood_matches_simulation():
     """
     The likelihood used in training sums over paths instead of sampling them. For one loan,
-    its probability of every last payment month and status should match simulated shares.
+    its probability of every last payment month and status should match simulated shares,
+    including when the chances of paying off and falling into arrears change with age.
     """
     torch.manual_seed(0)
     term, n_sims = 36, 100_000
-    loan = pd.DataFrame({'loan_amnt': [5000], 'int_rate': [9.5], 'installment': [159.95], 'n_report_d': [term]})
-    portfolio = simulate_matrix(loan, Template.DEMO_PROBS, n_sims=n_sims)
+    loan = pd.DataFrame({'loan_amnt': [5000], 'int_rate': [9.5], 'installment': [159.95], 'n_report_d': [term], 'term_numeric': [term]})
+    age_effect = AgeEffectNet()
+    with torch.no_grad():
+        age_effect.start[:] = torch.tensor([-1., 1.5])
+        age_effect.slope[:] = torch.tensor([2., -1.])
+        age_offsets = age_effect(torch.tensor([term]), term)
+    portfolio = Portfolio(**loan_tensors(loan, n_sims=n_sims), device='cpu')
+    for t in range(1, term + 1):
+        states = portfolio.current_hidden_states
+        logits = Template.DEMO_LOGITS[states] + (states == 1).unsqueeze(1) * age_offsets[0, t]
+        portfolio.step(torch.distributions.Categorical(logits=logits).sample())
     shape = (term + 1, len(STATUSES))
     simulated = torch.zeros(shape).index_put_(
         (portfolio.get_last_payment_month(), portfolio.get_status()), torch.ones(n_sims), accumulate=True) / n_sims
@@ -129,7 +148,7 @@ def test_likelihood_matches_simulation():
     months = torch.arange(term + 1)
     terms = [torch.full((term + 1,), float(loan[name][0])) for name in ('loan_amnt', 'installment', 'int_rate')]
     log_path, total, last, final = last_payment_paths(
-        Template.DEMO_LOGITS.expand(term + 1, 8, 8), *terms, torch.full((term + 1,), term), months)
+        Template.DEMO_LOGITS.expand(term + 1, 8, 8), age_offsets.expand(term + 1, -1, -1), *terms, torch.full((term + 1,), term), months)
     path = log_path.exp()
     exact = torch.zeros(shape).index_put_(
         (months.view(-1, 1, 1).expand_as(final), STATE_STATUS[final]), path, accumulate=True)

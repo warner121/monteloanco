@@ -80,6 +80,7 @@ def loan_tensors(loans, device='cpu', n_sims=1):
         loan_amnt=column('loan_amnt'),
         int_rate=column('int_rate'),
         num_timesteps=column('n_report_d'),
+        term=column('term_numeric'),
     )
 
 

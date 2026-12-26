@@ -75,6 +75,35 @@ class EmbeddingDecoderNet(nn.Module):
         return self.linear(embeddings).reshape(-1, 8, 8)
 
 
+class AgeEffectNet(nn.Module):
+    """
+    How the chances that an up-to-date loan pays off, or falls into arrears, change with
+    its age. Shared by all loans, as one snapshot cannot show it for each.
+
+    Each chance has a starting offset that fades out, and a slope over the share of the
+    term elapsed. Payoffs keep rising until the end of the term, while arrears build up
+    over the first months and then level off.
+    """
+
+    COLUMNS = [0, 2]  # from state 1 (up to date) to paid off, and to one month late
+
+    def __init__(self):
+        super().__init__()
+        self.start = nn.Parameter(torch.zeros(2))
+        self.log_fade_months = nn.Parameter(torch.full((2,), 6.).log())
+        self.slope = nn.Parameter(torch.zeros(2))
+
+    def forward(self, term, n_months):
+        """Offsets to the logits of row 1 in months 0 to `n_months`: (n_loans, n_months + 1, 8)."""
+        month = torch.arange(n_months + 1, device=term.device).float()
+        faded = self.start * torch.exp(-(month - 1).clamp(min=0).unsqueeze(1) / self.log_fade_months.exp())
+        elapsed = (month / term.float().unsqueeze(1)).clamp(max=1)
+        effect = faded + self.slope * elapsed.unsqueeze(2)
+        offsets = torch.zeros(len(term), n_months + 1, 8, device=term.device)
+        offsets[:, :, self.COLUMNS] = effect
+        return offsets
+
+
 # The hand-set matrix every offset is added to. It is never trained: the decoder's bias
 # learns how the portfolio's average differs from it.
 Template.DEMO_LOGITS = Template.probs_to_logits(Template.DEMO_PROBS)

@@ -34,7 +34,8 @@ def reconstruct(loans, n_sims=1, device='cpu'):
     x, networks = origination_tensor(loans, trained_features(), device, n_sims), trained_networks()
     logits = construct_transition_logits(networks['decoder'](guide(inputs, x, outcomes, **networks)))
     portfolio = Portfolio(**inputs, device=device)
-    for states in sample_known_path(logits, **scaled(inputs, outcomes)):
+    age_offsets = networks['age_effect'](inputs['term'], int(inputs['num_timesteps'].max()))
+    for states in sample_known_path(logits, age_offsets, **scaled(inputs, outcomes)):
         portfolio.step(states)
     return portfolio
 
@@ -116,6 +117,23 @@ def compare_status(loans, outcomes):
         'simulated': (simulated == code).mean(),
         'matched': (simulated[:, actual == code] == code).mean() if (actual == code).any() else np.nan,
     } for code in range(len(STATUSES))], index=STATUSES)
+
+
+def event_rates_by_age(loans, outcomes, status, ages=((1, 6), (7, 12), (13, 24), (25, 35))):
+    """
+    Monthly rate at which loans make their last payment and end in `status` (an index into
+    STATUSES), actual and simulated, by range of loan ages. As a share of loans still paying.
+    """
+    observed = observed_outcomes(loans)
+
+    def rates(month, final):
+        return [((month >= a) & (month <= b) & (final == status)).sum()
+                / sum((month >= m).sum() for m in range(a, b + 1)) for a, b in ages]
+
+    return pd.DataFrame({
+        'actual': rates(observed.last_pymnt_month.values, observed.status.values),
+        'simulated': rates(outcomes['last_pymnt_month'], outcomes['status']),
+    }, index=[f'{a}-{b}' for a, b in ages])
 
 
 def simulated_profit(loans, outcomes):

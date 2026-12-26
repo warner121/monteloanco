@@ -29,7 +29,10 @@ from .transitions import construct_transition_logits
 #
 # Level 3 -- monthly states, from h_{i,0} = 1 (up to date):
 #
-#   h_{i,t}  ~  Categorical( softmax(theta_i[h_{i,t-1}, :]) )    t = 1 ... T_i
+#   h_{i,t}  ~  Categorical( softmax(theta_i[h_{i,t-1}, :] + age_t) )    t = 1 ... T_i
+#
+#     age_t is shared by all loans. It applies only to loans that are up to date, and
+#     changes their chances of paying off and of falling into arrears with loan age.
 #
 # Level 4 -- observations, four per loan:
 #
@@ -77,7 +80,7 @@ class OutcomeEncoderNet(nn.Module):
     embedding from the prior mean, and its spread.
     """
 
-    N_FEATURES = len(STATUSES) + 9
+    N_FEATURES = len(STATUSES) + 10
 
     def __init__(self, n_features: int, embedding_size: int, hidden_size: int = 64):
         super().__init__()
@@ -88,7 +91,7 @@ class OutcomeEncoderNet(nn.Module):
         )
 
     @staticmethod
-    def outcome_features(loan_amnt, installments, int_rate, num_timesteps,
+    def outcome_features(loan_amnt, installments, int_rate, num_timesteps, term,
                  total_pre_chargeoff, last_pymnt_amnt, last_pymnt_month, status):
         """Everything the likelihood uses, as ratios of roughly unit size."""
         months, last_month = num_timesteps.float(), last_pymnt_month.float()
@@ -97,6 +100,7 @@ class OutcomeEncoderNet(nn.Module):
             torch.stack([
                 months / 60,
                 last_month / 60,
+                last_month / term,
                 (months - last_month).clamp(max=8) / 8,
                 (last_month == 0).float(),
                 total_pre_chargeoff / loan_amnt,
@@ -112,7 +116,7 @@ class OutcomeEncoderNet(nn.Module):
         return shift, nn.functional.softplus(raw_std + 0.5) + 1e-3
 
 
-def model(loans, x, outcomes=None, *, decoder, scorecard, encoder=None, n_total=None,
+def model(loans, x, outcomes=None, *, decoder, scorecard, age_effect, encoder=None, n_total=None,
           scaling_factor=1_000_000):
     """
     Generative model for a batch of loans, as set out above. `loans`, `x` and
@@ -124,6 +128,8 @@ def model(loans, x, outcomes=None, *, decoder, scorecard, encoder=None, n_total=
     num_timesteps = loans['num_timesteps']
     batch_size, device = len(num_timesteps), num_timesteps.device
     pyro.module('decoder', decoder)
+    pyro.module('age_effect', age_effect)
+    age_offsets = age_effect(loans['term'], int(num_timesteps.max()))
     if scorecard.net:
         pyro.module('scorecard', scorecard)
 
@@ -132,18 +138,20 @@ def model(loans, x, outcomes=None, *, decoder, scorecard, encoder=None, n_total=
         logits = construct_transition_logits(decoder(embeddings))
 
         if outcomes is not None:
-            pyro.factor('outcomes', outcome_log_prob(logits, **scaled(loans, outcomes, scaling_factor)))
+            pyro.factor('outcomes', outcome_log_prob(
+                logits, age_offsets, **scaled(loans, outcomes, scaling_factor)))
             return None
 
         portfolio = Portfolio(**loans, device=device, scaling_factor=scaling_factor)
         loan = torch.arange(batch_size, device=device)
         for t in range(1, portfolio.max_timesteps + 1):
-            portfolio.step(pyro.sample(
-                f'h_{t}', dist.Categorical(logits=logits[loan, portfolio.current_hidden_states])))
+            states = portfolio.current_hidden_states
+            next_logits = logits[loan, states] + (states == 1).unsqueeze(1) * age_offsets[:, t]
+            portfolio.step(pyro.sample(f'h_{t}', dist.Categorical(logits=next_logits)))
     return portfolio
 
 
-def guide(loans, x, outcomes, *, encoder, scorecard, decoder=None, n_total=None, scaling_factor=1_000_000):
+def guide(loans, x, outcomes, *, encoder, scorecard, decoder=None, age_effect=None, n_total=None, scaling_factor=1_000_000):
     """Approximate posterior of each loan's embedding given its data and outcomes. Returns a sample of it."""
     batch_size, device = len(loans['num_timesteps']), loans['num_timesteps'].device
     pyro.module('encoder', encoder)

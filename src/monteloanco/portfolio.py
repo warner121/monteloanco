@@ -41,11 +41,12 @@ class Portfolio:
     """
 
     def __init__(self, loan_amnt, installments, int_rate,
-                 num_timesteps=60, device='cuda:0', scaling_factor=1_000_000):
+                 num_timesteps=60, term=None, device='cuda:0', scaling_factor=1_000_000):
         self.batch_size = len(loan_amnt)
         self.loan_amnt = loan_amnt / scaling_factor
         self.installments = installments / scaling_factor
         self.int_rate = int_rate
+        self.term = term  # not needed for payments, which stop once the balance is cleared
         self.device = device
         self.scaling_factor = scaling_factor
 
