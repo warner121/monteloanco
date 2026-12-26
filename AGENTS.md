@@ -55,7 +55,7 @@ Each should beat the last on the temporal holdout.
 - Notebooks only import, comment and chart. Logic belongs in `src/monteloanco/`.
 
 ## Layout
-- `transitions.py`: the 8 states' hand-set matrix, the decoder from embeddings to matrix offsets, and the three effects shared by all loans.
+- `transitions.py`: the 7 states' hand-set matrix, the decoder from embeddings to matrix offsets, and the three effects shared by all loans.
 - `portfolio.py`: turns state transitions into payments, interest and balances. `payment_made` holds the payment rules, shared with the likelihood.
 - `likelihood.py`: exact probability of a loan's four outcomes given its matrix, summed over every possible path, so training samples no states. `sample_known_path` samples from those same paths.
 - `model.py`: the Pyro model and guide, with the full generative story in comments.
@@ -74,7 +74,7 @@ Checks the fast run is known to fail are listed in `KNOWN_FAILURES` in `tests/co
 
 ## How the snapshot reports loans
 These matter for young loans. Getting them wrong hardly shows on mature ones.
-- Loans are charged off after 5 months without a payment, so state 6 counts as charged off.
+- Loans are charged off after 5 months without a payment, which is state 6, where they stay.
 - About 6% of Current loans last paid the month before the snapshot. That payment is still to post, not missed, so `prepare_snapshot` ends what is known about them a month earlier.
 - The snapshot month, March 2019, is only partly recorded and shows about 40-50% of the usual payoffs. `CalendarNet.snapshot_effect` learns this, and it is not carried into forecasts.
 - Arrears jump in the first quarter of 2019 in every version trained. Most likely this is because late loans that may recover can only be seen then. The jump is also part of `snapshot_effect`. Carried forward, it added 3-4 points to projected charge-offs.
@@ -95,9 +95,9 @@ These matter for young loans. Getting them wrong hardly shows on mature ones.
 | Late (actual 2.2%) | 1.8% | 2.7% | within 3 points | 2.3% |
 | Charged off (actual 1.8%) | 0.6% | 1.4% | within 3 points | 1.8% |
 
-`predict` fails 2 of the slow checks: last payment coverage (narrowly), and charge-off rates by age (27% too low in months 1-3, against a limit of 25%). The fast run fails the same two, listed in `KNOWN_FAILURES`.
+`predict` fails 2 of the slow checks: last payment coverage (narrowly), and charge-off rates by age (27-29% too low in months 1-3, depending on the random draws, against a limit of 25%). The fast run fails the second too. Its coverage is right at the limit, so may pass or fail after any change.
 
-**Fresh loans:** those 21,864 guided several design choices. On 50,000 other 2018 loans, not used to choose the design, two random starts gave 0.995 and 0.996 for total payments, and 0.963 and 0.967 for last payments. The previous version, with one age curve for all loans, gave 1.007 and 1.016 there. The new one was kept because high-risk grades and matured loans are closer. Its fit to other unused 2018 loans was slightly better, but within chance. Five sets of 50,000 have now been drawn, so about 223,000 loans issued in 2018 remain unused. Draw from them to confirm future changes.
+**Fresh loans:** those 21,864 guided several design choices. On 50,000 other 2018 loans, not used to build the model, two random starts gave 0.995 and 0.996 for total payments, and 0.963 and 0.967 for last payments. The previous version, with one age curve for all loans, gave 1.007 and 1.016 there. The new one was kept because high-risk grades and matured loans are closer. Its fit to other unused 2018 loans was slightly better, but within chance. Five sets of 50,000 have now been drawn, so about 223,000 loans issued in 2018 remain unused. Draw from them to confirm future changes.
 
 **Projection**, checked on 13,209 matured 36-month loans issued since 2015 and projected from month 12: later payments 21.9 installments against 21.8 actual, and charge-offs 10.8% against 11.9%. These loans were trained on.
 
@@ -127,7 +127,7 @@ Check the forecast as well as the fit after any change: 2018 loans stop at the s
 Coverage includes the observation noise the model assumes (`OBSERVATION_STD`, $600 for a 36-month loan). Tightening it to $150 or $300 made predictions slightly worse.
 
 ## Known problems
-- **Charge-offs are too low:** 1.4% against 1.8% on 2018 loans, and 10.8% against 11.9% on matured loans projected from month 12. So the forecast is probably still somewhat optimistic. On 2018 loans, A (0.3% against 0.6%) and F-G are furthest out. About a fifth of the 2018 gap is loans charged off within 4 months of their last payment, which the model hardly allows. The rest is loans silent for 5 months or more, cause unknown. Loans that stopped paying in the last 3 months are over-simulated, but lowering `snapshot_effect` makes the fit worse.
+- **Charge-offs are too low:** 1.4% against 1.8% on 2018 loans, and 10.8% against 11.9% on matured loans projected from month 12. So the forecast is probably still somewhat optimistic. On 2018 loans, A (0.3% against 0.6%) and F-G are furthest out. About a fifth of the 2018 gap is loans charged off within 4 months of their last payment, which the model hardly allows. The rest is loans silent for 5 months or more, cause unknown. Letting late loans be charged off directly, at one learned chance per state, was tried and dropped: 2018 charge-offs rose to 1.9%, but with over 4 times too many 2-3 months after the last payment, and a worse fit to 2018 loans. Fast charge-offs become more common with age (11% within 4 months for loans that stop after 1 payment, 52% after 25), so another attempt needs a chance that rises with age. That pattern also argues against early fraud write-offs, and the data has no fraud flag. Loans that stopped paying in the last 3 months are over-simulated, but lowering `snapshot_effect` makes the fit worse.
 - **The forecast's ranges don't include a recession.** There are few loans from 2008-09, so the model learns hardly any rise in arrears then, although charge-offs ran at about 1.4 times normal. Use `recession` to test one. `MAX_EVIDENCE` limits how far such sparse quarters can move, because without it their noise made the swings 3-5 times too large.
 - **Ranges leave out uncertainty in the model.** Two random starts gave 14.9% and 14.6% of open loans charged off, and changes to the model have moved it between 13% and 15%.
 - **Large one-off payments are too rare:** 1.1% of open 2018 loans last paid over 1.5 installments, against 0.4% simulated.

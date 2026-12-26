@@ -3,17 +3,19 @@ import math
 import torch
 import torch.nn as nn
 
+from .portfolio import N_STATES
+
 
 class Template:
     """
-    Structural constants and domain-knowledge prior for the 8-state delinquency
+    Structural constants and domain-knowledge prior for the 7-state delinquency
     Markov chain.
 
-    States 0-7 encode loan performance buckets (prepaid, current, DPD-30, DPD-60,
-    DPD-90, DPD-120, just charged off, charged off). State 6 always moves to 7.
+    States 0-6 encode loan performance buckets (prepaid, current, DPD-30, DPD-60,
+    DPD-90, DPD-120, charged off).
 
     MASK
-        Boolean (8, 8) tensor encoding structurally forbidden transitions -- e.g. a
+        Boolean (7, 7) tensor encoding structurally forbidden transitions -- e.g. a
         loan cannot jump from current directly to DPD-90 in one period.  Forbidden
         entries are clamped to -inf in logit space, so they have exactly zero
         probability whatever a loan's offsets.
@@ -25,25 +27,23 @@ class Template:
     """
 
     MASK = torch.tensor([
-        [ False,  True,  True,  True,  True,  True,  True,  True ],
-        [ False, False, False,  True,  True,  True,  True,  True ],
-        [ False, False, False, False,  True,  True,  True,  True ],
-        [ False, False, False, False, False,  True,  True,  True ],
-        [ False, False, False, False, False, False,  True,  True ],
-        [ False, False, False, False, False, False, False,  True ],
-        [  True,  True,  True,  True,  True,  True,  True, False ],
-        [  True,  True,  True,  True,  True,  True,  True, False ],
+        [ False,  True,  True,  True,  True,  True,  True ],
+        [ False, False, False,  True,  True,  True,  True ],
+        [ False, False, False, False,  True,  True,  True ],
+        [ False, False, False, False, False,  True,  True ],
+        [ False, False, False, False, False, False,  True ],
+        [ False, False, False, False, False, False, False ],
+        [  True,  True,  True,  True,  True,  True, False ],
     ])
 
     DEMO_PROBS = torch.tensor([
-        [1.000, 0.000, 0.00, 0.00, 0.00, 0.00, 0.00, 0.0],
-        [0.030, 0.960, 0.01, 0.00, 0.00, 0.00, 0.00, 0.0],
-        [0.025, 0.325, 0.05, 0.60, 0.00, 0.00, 0.00, 0.0],
-        [0.020, 0.340, 0.00, 0.04, 0.60, 0.00, 0.00, 0.0],
-        [0.015, 0.355, 0.00, 0.00, 0.03, 0.60, 0.00, 0.0],
-        [0.010, 0.370, 0.00, 0.00, 0.00, 0.02, 0.60, 0.0],
-        [0.000, 0.000, 0.00, 0.00, 0.00, 0.00, 0.00, 1.0],
-        [0.000, 0.000, 0.00, 0.00, 0.00, 0.00, 0.00, 1.0],
+        [1.000, 0.000, 0.00, 0.00, 0.00, 0.00, 0.00],
+        [0.030, 0.960, 0.01, 0.00, 0.00, 0.00, 0.00],
+        [0.025, 0.325, 0.05, 0.60, 0.00, 0.00, 0.00],
+        [0.020, 0.340, 0.00, 0.04, 0.60, 0.00, 0.00],
+        [0.015, 0.355, 0.00, 0.00, 0.03, 0.60, 0.00],
+        [0.010, 0.370, 0.00, 0.00, 0.00, 0.02, 0.60],
+        [0.000, 0.000, 0.00, 0.00, 0.00, 0.00, 1.00],
     ])
 
     @staticmethod
@@ -60,7 +60,7 @@ class Template:
 
 class EmbeddingDecoderNet(nn.Module):
     """
-    Decode each loan's embedding into (8, 8) offsets, added to DEMO_LOGITS.
+    Decode each loan's embedding into (7, 7) offsets, added to DEMO_LOGITS.
 
     The layer is linear, and embeddings average 0 before anything is known about a loan,
     so its bias is the portfolio's average offset and its weights are how loans differ.
@@ -68,13 +68,13 @@ class EmbeddingDecoderNet(nn.Module):
 
     def __init__(self, embedding_size: int):
         super().__init__()
-        self.linear = nn.Linear(embedding_size, 64)   # 64 = 8 * 8
+        self.linear = nn.Linear(embedding_size, N_STATES ** 2)
         nn.init.normal_(self.linear.weight, std=0.1)  # start with every loan near DEMO_LOGITS
         nn.init.zeros_(self.linear.bias)
 
     def forward(self, embeddings: torch.Tensor) -> torch.Tensor:
-        """(n_loans, embedding_size) -> (n_loans, 8, 8) logit offsets, unmasked."""
-        return self.linear(embeddings).reshape(-1, 8, 8)
+        """(n_loans, embedding_size) -> (n_loans, 7, 7) logit offsets, unmasked."""
+        return self.linear(embeddings).reshape(-1, N_STATES, N_STATES)
 
 
 class AgeEffectNet(nn.Module):
@@ -101,7 +101,7 @@ class AgeEffectNet(nn.Module):
         nn.init.zeros_(self.by_embedding.weight)
 
     def forward(self, term, n_months, embeddings=None):
-        """Offsets to the logits of row 1 in months 0 to `n_months`: (n_loans, n_months + 1, 8). Without embeddings, the average curve."""
+        """Offsets to the logits of row 1 in months 0 to `n_months`: (n_loans, n_months + 1, 7). Without embeddings, the average curve."""
         start, slope = self.start, self.slope
         if embeddings is not None:
             start_shift, slope_shift = self.by_embedding(embeddings).unsqueeze(1).chunk(2, dim=2)
@@ -110,7 +110,7 @@ class AgeEffectNet(nn.Module):
         faded = start * torch.exp(-(month - 1).clamp(min=0).unsqueeze(1) / self.log_fade_months.exp())
         elapsed = (month / term.float().unsqueeze(1)).clamp(max=1)
         effect = faded + slope * elapsed.unsqueeze(2) + (month == 1).unsqueeze(1) * self.first_month
-        offsets = torch.zeros(len(term), n_months + 1, 8, device=term.device)
+        offsets = torch.zeros(len(term), n_months + 1, N_STATES, device=term.device)
         offsets[:, :, self.COLUMNS] = effect
         return offsets
 
@@ -189,5 +189,5 @@ Template.DEMO_LOGITS = Template.probs_to_logits(Template.DEMO_PROBS)
 
 
 def construct_transition_logits(offsets: torch.Tensor):
-    """Each loan's transition logits, (n_loans, 8, 8): DEMO_LOGITS plus its offsets, masked."""
+    """Each loan's transition logits, (n_loans, 7, 7): DEMO_LOGITS plus its offsets, masked."""
     return Template.apply_mask(Template.DEMO_LOGITS.to(offsets.device) + offsets)

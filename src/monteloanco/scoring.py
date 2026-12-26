@@ -3,6 +3,7 @@ import torch
 
 from .data import loan_tensors, origination_tensor, outcome_tensors
 from .likelihood import current_log_probs, state_distributions
+from .portfolio import CHARGED_OFF
 from .training import trained_features, trained_networks
 from .transitions import construct_transition_logits
 
@@ -31,7 +32,7 @@ def _logits(loans, known_outcomes, device, n_months):
 @torch.no_grad()
 def transition_probs(loans, known_outcomes=False, month=12, device='cpu'):
     """
-    Each loan's transition matrix, (n_loans, 8, 8), at its mean embedding from
+    Each loan's transition matrix, (n_loans, 7, 7), at its mean embedding from
     `loan_embeddings`, for the move into its given month.
     """
     logits, age_offsets = _logits(loans, known_outcomes, device, month)
@@ -45,4 +46,4 @@ def default_probability(loans, known_outcomes=False, months=12, device='cpu'):
     """Probability that each loan is charged off within `months` of being issued, in average times."""
     logits, age_offsets = _logits(loans, known_outcomes, device, months)
     current = current_log_probs(logits, age_offsets).exp()
-    return state_distributions(torch.softmax(logits, -1), current, months)[:, -1, 6:].sum(-1)
+    return state_distributions(torch.softmax(logits, -1), current, months)[:, -1, CHARGED_OFF]
