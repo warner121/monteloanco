@@ -33,6 +33,7 @@ The age effect changes an up-to-date loan's chances of paying off and of falling
 | What did a past loan's history look like? | `reconstruct`: the guide, then paths sampled to end in the known outcomes |
 | How will an existing loan continue? | `project`: the guide, then simulate on from its known status and balance |
 | What would a recession do to existing loans? | `project(loans, recession=(1.4, 6))`: arrears at 1.4 times normal for 6 quarters |
+| What will be collected after charge-off? | `fit_recoveries`, then `simulate_recoveries` on projected outcomes |
 | How will a new loan end up? | `predict(to_maturity(loans))` |
 
 - The guide has seen the outcomes, so anything using it is a reconstruction. Only `predict` may be scored as a prediction.
@@ -64,6 +65,7 @@ Each should beat the last on the temporal holdout.
 - `likelihood.py`: exact probability of a loan's four outcomes given its matrix, summed over every possible path, so training samples no states. `sample_known_path` samples from those same paths.
 - `model.py`: the Pyro model and guide, with the full generative story in comments.
 - `simulation.py`: `predict`, `reconstruct`, `project`, `to_maturity`, `simulate_prior` (untrained baseline), `simulate_matrix` (one fixed matrix), and comparison with actuals.
+- `recoveries.py`: one curve for money collected after charge-off, fitted to past charge-offs. Separate from the Pyro model, so changing it needs no retraining.
 - `data.py`, `training.py`, `scoring.py`, `plots.py`: everything else the notebooks use.
 - Notebooks: `01_dataprep`, `02_demo`, `03_model` (train), `04_inspect` (matrices and scores), `05_simulate` (portfolio vs actuals).
 - Data and weights are not in git. `01` needs the Kaggle CSV in `../lendingclub/`; the tests need `training.jsonl.gz`, and training needs `all_loans.jsonl.gz`. `param_store.pt` holds the scorecard, decoder, shared effects and guide network, and the names of the features they use, and works on any loans in any order.
@@ -114,6 +116,15 @@ These matter for young loans. Getting them wrong hardly shows on mature ones.
 | Lifetime profit | $2.34bn ($2.03bn to $2.58bn) | $105m ($90m to $117m) |
 | Open loans that end up charged off | 17% (14% to 20%) | 17% (14% to 21%) |
 
+**Recoveries**, after fees, on all 2.26 million loans:
+| | |
+|---|---|
+| Collected by the snapshot | $0.27bn |
+| Still to come, from past and projected charge-offs | $0.18bn ($0.13bn to $0.25bn) |
+| Lifetime profit after recoveries | $2.80bn ($2.50bn to $3.04bn) |
+
+About 10% of unpaid principal is collected in the end, nearly all within a year and a half of the last payment, whatever the grade or term. Fitted to loans issued before 2016 or 2017, the curve predicts 13-15% too much for later loans, which is within the 20% spread between periods that the range allows for. The range assumes a period's level applies to everything still to come. All other profit figures here leave recoveries out.
+
 **Recession**, on all 2.26 million loans, starting straight after the snapshot and lasting six quarters:
 | Arrears, times normal | Lifetime profit | Open loans that end up charged off |
 |---|---|---|
@@ -136,7 +147,7 @@ Coverage includes the observation noise the model assumes (`OBSERVATION_STD`, $6
 - **Ranges leave out uncertainty in the model.** Three trainings gave 17% of open loans charged off, but changes to the model have moved it between 13% and 17%.
 - **Large one-off payments are too rare:** 1.1% of open 2018 loans last paid over 1.5 installments, against 0.4% simulated.
 - **Outcomes say little about one loan.** With one snapshot per loan, letting loans differ without origination data improved the held-out log likelihood by only 0.0016 per loan. So a projection depends mostly on a loan's inputs, status, balance and age.
-- Recoveries after charge-off are left out of profit.
+- Recoveries are assumed unchanged in a recession, when they would probably fall.
 - The likelihood leaves out extra interest from earlier, cured arrears, and lump sums by loans that were late at their last payment.
 
 ## Checks to add

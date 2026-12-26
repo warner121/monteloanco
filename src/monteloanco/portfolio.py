@@ -160,6 +160,10 @@ class Portfolio:
         months = torch.arange(1, self.max_timesteps + 1, device=self.device).unsqueeze(1)
         return (paid * months).max(0)[0]
 
+    def get_unpaid_principal(self):
+        """Principal still owed at the end of the observed window T_i."""
+        return torch.stack(self.balances_history).gather(0, self.num_timesteps.unsqueeze(0)).squeeze(0)
+
     def get_status(self):
         """Status at the end of the observed window T_i, as an index into STATUSES."""
         states = torch.stack(self.hidden_states_history).long()

@@ -107,10 +107,10 @@ def simulate_prior(loans, n_sims=1, device='cpu'):
 
 def simulate_outcomes(loans, simulator=predict, n_sims=100, device='cpu', max_rows=100_000):
     """
-    Simulate the four outcomes in `observed_outcomes`, with amounts in dollars, working
-    in chunks to limit memory. Returns arrays of shape (n_sims, n_loans).
+    Simulate the four outcomes in `observed_outcomes`, and the principal left unpaid, with
+    amounts in dollars, working in chunks to limit memory. Returns arrays of shape (n_sims, n_loans).
     """
-    outcomes = {'total_pre_chargeoff': [], 'last_pymnt_amnt': [], 'last_pymnt_month': [], 'status': []}
+    outcomes = {'total_pre_chargeoff': [], 'last_pymnt_amnt': [], 'last_pymnt_month': [], 'status': [], 'unpaid_principal': []}
     chunk = max(1, max_rows // len(loans))
     for start in range(0, n_sims, chunk):
         n = min(chunk, n_sims - start)
@@ -120,6 +120,7 @@ def simulate_outcomes(loans, simulator=predict, n_sims=100, device='cpu', max_ro
             ('last_pymnt_amnt', portfolio.get_last_payment() * portfolio.scaling_factor),
             ('last_pymnt_month', portfolio.get_last_payment_month()),
             ('status', portfolio.get_status()),
+            ('unpaid_principal', portfolio.get_unpaid_principal() * portfolio.scaling_factor),
         ):
             outcomes[name].append(values.view(n, len(loans)).cpu().numpy())
     return {name: np.concatenate(values) for name, values in outcomes.items()}

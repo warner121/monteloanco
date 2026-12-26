@@ -8,10 +8,11 @@ import pytest
 import torch
 
 from monteloanco import Template
-from monteloanco.data import loan_tensors, observed_outcomes, origination_tensor
+from monteloanco.data import loan_tensors, observed_outcomes, origination_tensor, split_by_issue_date
 from monteloanco.likelihood import last_payment_paths, outcome_log_prob
 from monteloanco.model import model, observation_std, scaled
 from monteloanco.portfolio import CHARGED_OFF, N_STATES, STATE_STATUS, STATUSES, Portfolio
+from monteloanco.recoveries import expected_recoveries, fit_recoveries
 from monteloanco.scoring import default_probability, loan_embeddings
 from monteloanco.simulation import event_rates_by_age, project, simulate_matrix, simulate_outcomes, simulated_profit
 from monteloanco.training import build_networks, trained_features, trained_networks
@@ -125,6 +126,23 @@ def test_recession_raises_charge_offs(trained):
         paid.append(outcomes['total_pre_chargeoff'].sum())
     assert rate[1] / rate[0] == pytest.approx(2, rel=0.15)
     assert paid[1] < paid[0]
+
+
+def test_recoveries(all_loans, reconstructed):
+    """
+    A curve fitted to loans issued before 2016 should predict what was collected on later ones, and
+    simulated charge-offs should leave as much principal unpaid as real ones.
+    """
+    past, later = split_by_issue_date(all_loans, '2016-01-01')
+    predicted, still_to_come = expected_recoveries(later, fit_recoveries(past))
+    charged_off = later.loan_status.str.contains('Charged Off')
+    assert predicted == pytest.approx(later.net_recoveries[charged_off].sum(), rel=0.25)
+    assert still_to_come > 0
+
+    lost = (observed_outcomes(reconstructed.loans).status == 4).values
+    ended = reconstructed.outcomes['status'][:, lost] == 4
+    simulated = np.where(ended, reconstructed.outcomes['unpaid_principal'][:, lost], 0.).sum() / ended.sum()
+    assert simulated == pytest.approx(reconstructed.loans.unpaid_principal[lost].mean(), rel=0.05)
 
 
 def test_projection_to_maturity(trained):
