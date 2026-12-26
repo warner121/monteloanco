@@ -56,7 +56,7 @@ def to_maturity(loans, extra_months=12):
 
 
 @torch.no_grad()
-def project(loans, n_sims=1, device='cpu', extra_months=12):
+def project(loans, n_sims=1, device='cpu', extra_months=12, recession=None):
     """
     Simulate existing loans on from the snapshot to the end of their term, and `extra_months`
     more for late loans to finish. Returns the Portfolio of months after the snapshot only.
@@ -64,6 +64,9 @@ def project(loans, n_sims=1, device='cpu', extra_months=12):
     Each loan starts from its known status and outstanding principal, with its embedding
     drawn from the guide. The status "late over 30 days" covers several states, so the
     state is drawn from histories that fit the loan's outcomes. Closed loans pay nothing.
+
+    `recession`, (multiple, quarters), tests a recession that starts straight after the snapshot:
+    arrears run at `multiple` times normal for that many quarters.
     """
     inputs, outcomes = loan_tensors(loans, device, n_sims), outcome_tensors(loans, device, n_sims)
     x, networks = origination_tensor(loans, trained_features(), device, n_sims), trained_networks()
@@ -83,7 +86,7 @@ def project(loans, n_sims=1, device='cpu', extra_months=12):
              'paid_lump': lump_month > 0}
     inputs['num_timesteps'] = (inputs['term'] + extra_months - months).clamp(min=1)
     conditioned = pyro.condition(model, data={'z': embeddings})
-    return conditioned(inputs, x, start=start, n_sims=n_sims, **networks)
+    return conditioned(inputs, x, start=start, n_sims=n_sims, recession=recession, **networks)
 
 
 @torch.no_grad()

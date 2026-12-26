@@ -157,7 +157,7 @@ def quarters_needed(loans, start=None):
 
 
 def model(loans, x, outcomes=None, *, decoder, scorecard, age_effect, lump_sums, calendar, encoder=None, n_total=None,
-          scaling_factor=1_000_000, start=None, n_sims=1):
+          scaling_factor=1_000_000, start=None, n_sims=1, recession=None):
     """
     Generative model for a batch of loans, as set out above. `loans`, `x` and
     `outcomes` are from `loan_tensors`, `origination_tensor` and `outcome_tensors`. With outcomes, for training, it returns
@@ -169,6 +169,8 @@ def model(loans, x, outcomes=None, *, decoder, scorecard, age_effect, lump_sums,
     `start` simulates loans on from part-way through: a dict of tensors with each loan's
     `months` since issue, `states`, `balances` in dollars, and optionally whether it has
     already `paid_lump`, a lump sum.
+
+    `recession` adds one after the snapshot, as in `CalendarNet.sample_paths`.
 
     `n_total` is the number of loans the batch was drawn from, to scale the loss.
     """
@@ -183,7 +185,7 @@ def model(loans, x, outcomes=None, *, decoder, scorecard, age_effect, lump_sums,
         path = pyro.sample('calendar_path', dist.MultivariateNormal(
             torch.zeros(2, len(calendar.mean), device=device), calendar.covariance()).to_event(1)).T.unsqueeze(0)
     else:
-        path = calendar.sample_paths(n_sims, quarters_needed(loans, start))
+        path = calendar.sample_paths(n_sims, quarters_needed(loans, start), recession)
     if scorecard.net:
         pyro.module('scorecard', scorecard)
 

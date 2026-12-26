@@ -1,3 +1,5 @@
+import math
+
 import torch
 import torch.nn as nn
 
@@ -161,15 +163,24 @@ class CalendarNet(nn.Module):
         correlation = torch.sigmoid(self.logit_persistence).view(2, 1, 1) ** apart
         return variance * (correlation + 1e-4 * torch.eye(len(quarter), device=quarter.device))
 
-    def sample_paths(self, n_paths, n_quarters):
-        """Independent draws of the offsets in every quarter from the first: (n_paths, n_quarters, 2)."""
+    def sample_paths(self, n_paths, n_quarters, recession=None):
+        """
+        Independent draws of the offsets in every quarter from the first: (n_paths, n_quarters, 2).
+        `recession`, (multiple, quarters), multiplies the odds of falling into arrears by
+        `multiple` in each of the first `quarters` after the snapshot, on top of the random draws.
+        """
         known = self.mean + self.log_spread.exp() * torch.randn(n_paths, *self.mean.shape, device=self.mean.device)
         persistence, sd = torch.sigmoid(self.logit_persistence), self.log_sd.exp()
         path = list(known.unbind(1))
         while len(path) < n_quarters:
             shock = sd * (1 - persistence ** 2).sqrt() * torch.randn_like(path[-1])
             path.append(persistence * path[-1] + shock)
-        return torch.stack(path, 1)
+        paths = torch.stack(path, 1)
+        if recession is not None:
+            multiple, quarters = recession
+            first = len(self.mean)
+            paths[:, first:first + quarters, 1] += math.log(multiple)
+        return paths
 
 
 # The hand-set matrix every offset is added to. It is never trained: the decoder's bias

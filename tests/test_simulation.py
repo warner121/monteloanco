@@ -1,4 +1,6 @@
 """Does the trained model reproduce what the loans actually paid?"""
+from functools import partial
+
 import numpy as np
 import pandas as pd
 import pyro
@@ -11,7 +13,7 @@ from monteloanco.likelihood import last_payment_paths, outcome_log_prob
 from monteloanco.model import model, observation_std, scaled
 from monteloanco.portfolio import STATE_STATUS, STATUSES, Portfolio
 from monteloanco.scoring import default_probability, loan_embeddings
-from monteloanco.simulation import event_rates_by_age, project, simulate_matrix, simulated_profit
+from monteloanco.simulation import event_rates_by_age, project, simulate_matrix, simulate_outcomes, simulated_profit
 from monteloanco.training import build_networks, trained_features, trained_networks
 from monteloanco.transitions import AgeEffectNet
 
@@ -107,6 +109,22 @@ def test_projection_from_part_way(trained, all_loans):
           f'{actual.mean():.2f}; charged off, simulated {charged_off[0]:.3f}, actual {charged_off[1]:.3f}; {kept.sum()} loans')
     assert simulated.mean() == pytest.approx(actual.mean(), rel=0.05)
     assert charged_off[0] == pytest.approx(charged_off[1], abs=0.03)
+
+
+def test_recession_raises_charge_offs(trained):
+    """In a recession, charge-offs of up-to-date loans should rise by about its multiple while it lasts."""
+    loans = trained.loans[trained.loans.loan_status == 'Current'].head(5_000)
+    rate, paid = [], []
+    for recession in (None, (2., 6)):
+        pyro.set_rng_seed(0)
+        outcomes = simulate_outcomes(loans, partial(project, recession=recession), n_sims=10)
+        # months are counted from the snapshot, and the last payment comes the month before falling behind
+        last = outcomes['last_pymnt_month']
+        still_paying = sum((last >= month).sum() for month in range(18))
+        rate.append(((outcomes['status'] == 4) & (last < 18)).sum() / still_paying)
+        paid.append(outcomes['total_pre_chargeoff'].sum())
+    assert rate[1] / rate[0] == pytest.approx(2, rel=0.15)
+    assert paid[1] < paid[0]
 
 
 def test_projection_to_maturity(trained):

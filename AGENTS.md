@@ -28,6 +28,7 @@ The age effect changes an up-to-date loan's chances of paying off and of falling
 | How will a new application perform? | `predict`: the model alone |
 | What did a past loan's history look like? | `reconstruct`: the guide, then paths sampled to end in the known outcomes |
 | How will an existing loan continue? | `project`: the guide, then simulate on from its known status and balance |
+| What would a recession do to existing loans? | `project(loans, recession=(1.4, 6))`: arrears at 1.4 times normal for 6 quarters |
 | How will a new loan end up? | `predict(to_maturity(loans))` |
 
 - The guide has seen the outcomes, so anything using it is a reconstruction. Only `predict` may be scored as a prediction.
@@ -109,6 +110,16 @@ These matter for young loans. Getting them wrong hardly shows on mature ones.
 | Lifetime profit | $2.56bn ($2.37bn to $2.75bn) | $115m ($105m to $123m) |
 | Open loans that end up charged off | 15% (13% to 17%) | 15% (13% to 17%) |
 
+**Recession**, on all 2.26 million loans, starting straight after the snapshot and lasting six quarters:
+| Arrears, times normal | Lifetime profit | Open loans that end up charged off |
+|---|---|---|
+| 1 (forecast above) | $2.56bn ($2.37bn to $2.75bn) | 15% |
+| 1.4 (as in 2008Q1 to 2009Q2) | $2.27bn ($2.03bn to $2.49bn) | 18% |
+| 1.85 (assumed) | $1.97bn ($1.68bn to $2.25bn) | 21% |
+| 2.5 (assumed) | $1.59bn ($1.23bn to $1.90bn) | 25% |
+
+The 1.4 is 374 charge-offs in those quarters against 265 expected from 36-month loans issued 2010-14, at the same sub-grade and age. An earlier figure of 1.85 was for 2008 alone, by a cruder measure. Only arrears are stressed: payoffs, recoveries and how late loans catch up are unchanged.
+
 Check the forecast as well as the fit after any change: 2018 loans stop at the snapshot, so they cannot show errors in what happens after it.
 
 **Ranking:** on matured 36-month loans, the predicted 12-month default probability finds unprofitable loans with AUC 0.65, no better than sub-grade alone. The AUC of 0.95-0.98 on `main` was hindsight, as each loan was scored from its own outcomes.
@@ -117,7 +128,7 @@ Coverage includes the observation noise the model assumes (`OBSERVATION_STD`, $6
 
 ## Known problems
 - **Charge-offs are too low:** 1.4% against 1.8% on 2018 loans, and 10.8% against 11.9% on matured loans projected from month 12. So the forecast is probably still somewhat optimistic. On 2018 loans, A (0.3% against 0.6%) and F-G are furthest out. About a fifth of the 2018 gap is loans charged off within 4 months of their last payment, which the model hardly allows. The rest is loans silent for 5 months or more, cause unknown. Loans that stopped paying in the last 3 months are over-simulated, but lowering `snapshot_effect` makes the fit worse.
-- **A severe recession is not represented.** There are few loans from 2008-09, so the model learns hardly any rise in arrears then, although charge-offs ran at about 1.85 times normal. `MAX_EVIDENCE` limits how far such sparse quarters can move, because without it their noise made the swings 3-5 times too large.
+- **The forecast's ranges don't include a recession.** There are few loans from 2008-09, so the model learns hardly any rise in arrears then, although charge-offs ran at about 1.4 times normal. Use `recession` to test one. `MAX_EVIDENCE` limits how far such sparse quarters can move, because without it their noise made the swings 3-5 times too large.
 - **Ranges leave out uncertainty in the model.** Two random starts gave 14.9% and 14.6% of open loans charged off, and changes to the model have moved it between 13% and 15%.
 - **Large one-off payments are too rare:** 1.1% of open 2018 loans last paid over 1.5 installments, against 0.4% simulated.
 - **Outcomes say little about one loan.** With one snapshot per loan, letting loans differ without origination data improved the held-out log likelihood by only 0.0016 per loan. So a projection depends mostly on a loan's inputs, status, balance and age.
