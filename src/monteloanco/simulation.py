@@ -26,7 +26,7 @@ def predict(loans, n_sims=1, device='cpu'):
 
 def _known_offsets(networks, inputs, n_sims):
     path = networks['calendar'].sample_paths(n_sims, quarters_needed(inputs))
-    return monthly_offsets(networks['age_effect'], path, networks['calendar'].last_month, inputs, int(inputs['num_timesteps'].max()))
+    return monthly_offsets(networks['age_effect'], path, networks['calendar'].snapshot_effect, inputs, int(inputs['num_timesteps'].max()))
 
 
 @torch.no_grad()

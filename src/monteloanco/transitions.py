@@ -133,8 +133,9 @@ class CalendarNet(nn.Module):
     and spread. Later quarters are drawn from the process.
 
     The snapshot was taken before its last month was fully recorded, so that month shows about
-    half the usual payoffs. `last_month` allows for this, so it isn't mistaken for a change in
-    conditions and carried into forecasts.
+    half the usual payoffs. Arrears jump in its last quarter, most likely because that is the
+    only time loans that are late but may recover can be seen. `snapshot_effect` allows for
+    both, so they aren't mistaken for a change in conditions and carried into forecasts.
     """
 
     def __init__(self, n_quarters: int):
@@ -142,7 +143,7 @@ class CalendarNet(nn.Module):
         self.log_sd = nn.Parameter(torch.full((2,), 0.2).log())
         self.logit_persistence = nn.Parameter(torch.full((2,), 2.))
         self.mean = nn.Parameter(torch.zeros(n_quarters, 2))
-        self.last_month = nn.Parameter(torch.zeros(2))
+        self.snapshot_effect = nn.Parameter(torch.zeros(2))  # payoffs, arrears
         self.log_spread = nn.Parameter(torch.full((n_quarters, 2), 0.1).log())
 
     def covariance(self):

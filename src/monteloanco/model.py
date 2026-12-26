@@ -132,10 +132,11 @@ def lump_sum_share(lump_sums):
     return dist.Beta(*lump_sums.log_shape.exp())
 
 
-def monthly_offsets(age_effect, calendar, last_month, loans, n_months):
+def monthly_offsets(age_effect, calendar, snapshot_effect, loans, n_months):
     """
     Offsets to row 1 of each loan's matrix in months 0 to `n_months`, (n_loans, n_months + 1, 8),
-    from its age and the calendar quarter, plus `last_month` in the month of the snapshot.
+    from its age and the calendar quarter, plus `snapshot_effect`: on payoffs in the
+    month of the snapshot, and on arrears in its quarter.
     `calendar` is (n_paths, n_quarters, 2), where
     the loans are the same set repeated once for each path.
     """
@@ -145,7 +146,7 @@ def monthly_offsets(age_effect, calendar, last_month, loans, n_months):
     month = loans['issue_month'].unsqueeze(1) + torch.arange(n_months + 1, device=device)
     shared = torch.zeros_like(offsets)
     shared[:, :, age_effect.COLUMNS] = calendar[path.unsqueeze(1), (month // 3).clamp(max=calendar.shape[1] - 1)] \
-        + (month == SNAPSHOT_MONTH).unsqueeze(2) * last_month
+        + torch.stack([month == SNAPSHOT_MONTH, (month <= SNAPSHOT_MONTH) & (month > SNAPSHOT_MONTH - 3)], 2) * snapshot_effect
     return offsets + shared
 
 
@@ -183,7 +184,7 @@ def model(loans, x, outcomes=None, *, decoder, scorecard, age_effect, lump_sums,
             torch.zeros(2, len(calendar.mean), device=device), calendar.covariance()).to_event(1)).T.unsqueeze(0)
     else:
         path = calendar.sample_paths(n_sims, quarters_needed(loans, start))
-    age_offsets = monthly_offsets(age_effect, path, calendar.last_month, loans, int((months + num_timesteps).max()))
+    age_offsets = monthly_offsets(age_effect, path, calendar.snapshot_effect, loans, int((months + num_timesteps).max()))
     if scorecard.net:
         pyro.module('scorecard', scorecard)
 

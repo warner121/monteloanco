@@ -24,6 +24,10 @@ import torch.distributions as dist
 
 from .portfolio import MIN_LUMP_SHARE, STATE_STATUS, STATUSES, payment_made
 
+# Share of loans assumed to follow rules that are not modelled, such as those whose rate was cut
+# after issue. Without it one such loan can be impossible, which breaks training.
+UNEXPLAINED = 0.001
+
 STATUS_MISMATCH = 0.01  # chance that an open or charged-off loan's status differs from its state's
 
 
@@ -237,7 +241,11 @@ def joint_with_lump_sums(logits, age_offsets, lump_sums, term=None, **loans_and_
 
 def outcome_log_prob(logits, age_offsets, lump_sums, **loans_and_outcomes):
     """Log probability of each loan's four outcomes given its transition logits: (n_loans,)."""
-    return joint_with_lump_sums(logits, age_offsets, lump_sums, **loans_and_outcomes)[0].logsumexp(1)
+    log_joint, _, _ = joint_with_lump_sums(logits, age_offsets, lump_sums, **loans_and_outcomes)
+    # an unexplained loan could have any month and status, and amounts anywhere up to the loan's size
+    n_outcomes = (loans_and_outcomes['num_timesteps'] + 1) * len(STATUSES)
+    log_unexplained = math.log(UNEXPLAINED) - n_outcomes.log() - 2 * loans_and_outcomes['loan_amnt'].float().log()
+    return torch.cat([log_joint + math.log(1 - UNEXPLAINED), log_unexplained.unsqueeze(1)], 1).logsumexp(1)
 
 
 def sample_known_path(logits, age_offsets, lump_sums, **loans_and_outcomes):
@@ -251,6 +259,9 @@ def sample_known_path(logits, age_offsets, lump_sums, **loans_and_outcomes):
     """
     n, device = len(logits), logits.device
     log_joint, final, shares = joint_with_lump_sums(logits, age_offsets, lump_sums, **loans_and_outcomes)
+    # loans the model cannot explain are taken to have paid an installment while up to date
+    impossible = torch.isneginf(log_joint).all(1)
+    log_joint[impossible, 8 * 1 + 1] = 0.
     cell = dist.Categorical(logits=log_joint).sample()
     loan = torch.arange(n, device=device)
     old, new = cell // 8, cell % 8

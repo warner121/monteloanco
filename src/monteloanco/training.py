@@ -13,6 +13,11 @@ from .transitions import AgeEffectNet, CalendarNet, EmbeddingDecoderNet, LumpSum
 _trained = {'features': None}
 
 
+# Most loans' worth of evidence to weigh against the prior on good and bad times. With millions of
+# loans, noise in early quarters with few loans would otherwise make the swings far too large.
+MAX_EVIDENCE = 100_000
+
+
 def build_networks(n_features, embedding_size, device='cpu'):
     return {
         'decoder': EmbeddingDecoderNet(embedding_size).to(device),
@@ -45,6 +50,7 @@ def train(loans, num_iterations, features=DEFAULT_FEATURES, lr=0.03, batch_size=
     inputs, outcomes = loan_tensors(loans, device), outcome_tensors(loans, device)
     x = origination_tensor(loans, features, device)
     n = len(loans)
+    n_total = min(n, MAX_EVIDENCE)
 
     losses = []
     with tqdm(total=num_iterations, desc='Steps', disable=not progress) as bar:
@@ -52,7 +58,7 @@ def train(loans, num_iterations, features=DEFAULT_FEATURES, lr=0.03, batch_size=
             rows = torch.randint(n, (batch_size,), device=device) if batch_size < n else slice(None)
             losses.append(svi.step(
                 {k: v[rows] for k, v in inputs.items()}, x[rows], {k: v[rows] for k, v in outcomes.items()},
-                n_total=n, **networks) / n)
+                n_total=n_total, **networks) / n_total)
             bar.set_postfix(loss=f'{losses[-1]:.4g}')
             bar.update(1)
     return losses
