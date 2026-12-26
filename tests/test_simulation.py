@@ -94,7 +94,7 @@ def test_projection_from_part_way(trained, all_loans):
     pyro.set_rng_seed(1)
     with torch.no_grad():
         portfolio = model(inputs, origination_tensor(loans, trained_features(), n_sims=n_sims), **trained_networks(),
-                          start={'months': months, 'states': torch.ones_like(months), 'balances': balances})
+                          n_sims=n_sims, start={'months': months, 'states': torch.ones_like(months), 'balances': balances})
     paid_again = (portfolio.get_last_payment_month() > 0).numpy()
     total = portfolio.get_total_pre_chargeoff().numpy() * portfolio.scaling_factor
 
@@ -222,6 +222,8 @@ def test_likelihood_recognises_lump_sums(sample):
     loans, x = loan_tensors(sample, n_sims=3), origination_tensor(sample, (), n_sims=3)
     with torch.no_grad():
         nets['lump_sums'].logit_rate.fill_(-4.)
+        nets['calendar'].mean.zero_()
+        nets['calendar'].log_spread.fill_(-10.)
         portfolio = model(loans, x, **nets)
         noise = observation_std(loans['num_timesteps'])
         dollars = portfolio.scaling_factor

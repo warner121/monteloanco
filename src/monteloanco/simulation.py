@@ -7,7 +7,7 @@ from sklearn.metrics import r2_score, root_mean_squared_error
 
 from .data import loan_tensors, observed_outcomes, origination_tensor, outcome_tensors
 from .likelihood import sample_known_path
-from .model import guide, model, observation_std, scaled
+from .model import guide, model, monthly_offsets, observation_std, quarters_needed, scaled
 from .portfolio import STATE_STATUS, STATUSES, Portfolio
 from .training import trained_features, trained_networks
 from .transitions import Template, construct_transition_logits
@@ -21,7 +21,12 @@ def predict(loans, n_sims=1, device='cpu'):
     full set of loans repeated `n_sims` times.
     """
     x = origination_tensor(loans, trained_features(), device, n_sims)
-    return model(loan_tensors(loans, device, n_sims), x, **trained_networks())
+    return model(loan_tensors(loans, device, n_sims), x, n_sims=n_sims, **trained_networks())
+
+
+def _known_offsets(networks, inputs, n_sims):
+    path = networks['calendar'].sample_paths(n_sims, quarters_needed(inputs))
+    return monthly_offsets(networks['age_effect'], path, inputs, int(inputs['num_timesteps'].max()))
 
 
 @torch.no_grad()
@@ -33,7 +38,7 @@ def reconstruct(loans, n_sims=1, device='cpu'):
     inputs, outcomes = loan_tensors(loans, device, n_sims), outcome_tensors(loans, device, n_sims)
     x, networks = origination_tensor(loans, trained_features(), device, n_sims), trained_networks()
     logits = construct_transition_logits(networks['decoder'](guide(inputs, x, outcomes, **networks)))
-    age_offsets = networks['age_effect'](inputs['term'], int(inputs['num_timesteps'].max()))
+    age_offsets = _known_offsets(networks, inputs, n_sims)
     path, lump_sums = sample_known_path(logits, age_offsets, networks['lump_sums'], **scaled(inputs, outcomes))
     portfolio = Portfolio(**inputs, device=device, lump_sums=lump_sums)
     for states in path:
@@ -64,7 +69,7 @@ def project(loans, n_sims=1, device='cpu', extra_months=12):
     embeddings = guide(inputs, x, outcomes, **networks)
     logits = construct_transition_logits(networks['decoder'](embeddings))
     months = inputs['num_timesteps']
-    age_offsets = networks['age_effect'](inputs['term'], int(months.max()))
+    age_offsets = _known_offsets(networks, inputs, n_sims)
     path, _ = sample_known_path(logits, age_offsets, networks['lump_sums'], **scaled(inputs, outcomes))
     states = path[
         months - 1, torch.arange(len(months), device=device)]
@@ -76,7 +81,7 @@ def project(loans, n_sims=1, device='cpu', extra_months=12):
     start = {'months': months, 'states': states, 'balances': balances * ((states > 0) & (states < 7))}
     inputs['num_timesteps'] = (inputs['term'] + extra_months - months).clamp(min=1)
     conditioned = pyro.condition(model, data={'z': embeddings})
-    return conditioned(inputs, x, start=start, **networks)
+    return conditioned(inputs, x, start=start, n_sims=n_sims, **networks)
 
 
 @torch.no_grad()

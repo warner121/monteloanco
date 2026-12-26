@@ -5,9 +5,9 @@ import pyro
 import torch
 from tqdm.auto import tqdm
 
-from .data import DEFAULT_FEATURES, loan_tensors, origination_tensor, outcome_tensors
+from .data import DEFAULT_FEATURES, N_QUARTERS, loan_tensors, origination_tensor, outcome_tensors
 from .model import OutcomeEncoderNet, ScorecardNet, guide, model
-from .transitions import AgeEffectNet, EmbeddingDecoderNet, LumpSumNet
+from .transitions import AgeEffectNet, CalendarNet, EmbeddingDecoderNet, LumpSumNet
 
 # Names of the FEATURES the parameters in the pyro param store were trained on
 _trained = {'features': None}
@@ -19,6 +19,7 @@ def build_networks(n_features, embedding_size, device='cpu'):
         'scorecard': ScorecardNet(n_features, embedding_size).to(device),
         'age_effect': AgeEffectNet().to(device),
         'lump_sums': LumpSumNet().to(device),
+        'calendar': CalendarNet(N_QUARTERS).to(device),
         'encoder': OutcomeEncoderNet(n_features, embedding_size).to(device),
     }
 
@@ -65,7 +66,7 @@ def trained_features():
 
 
 def trained_networks():
-    """The trained decoder, scorecard, age effect, lump sums and encoder, as arguments for the model and guide."""
+    """The trained decoder, scorecard, age effect, lump sums, calendar and encoder, as arguments for the model and guide."""
     features, params = trained_features(), pyro.get_param_store()
     weight = params['decoder$$$linear.weight']
     with torch.random.fork_rng(devices=[]):  # initial weights are overwritten, so don't use up random numbers

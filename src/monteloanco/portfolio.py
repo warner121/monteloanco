@@ -47,7 +47,7 @@ class Portfolio:
     """
 
     def __init__(self, loan_amnt, installments, int_rate,
-                 num_timesteps=60, term=None, device='cuda:0', scaling_factor=1_000_000, start=None, lump_sums=None):
+                 num_timesteps=60, term=None, issue_month=None, device='cuda:0', scaling_factor=1_000_000, start=None, lump_sums=None):
         """Loans start up to date and owing `loan_amnt`, or part-way through from `start` (see `model`).
 
         `lump_sums` is the month (of this simulation) in which each loan pays a lump sum on top
@@ -59,7 +59,7 @@ class Portfolio:
         self.loan_amnt = loan_amnt / scaling_factor
         self.installments = installments / scaling_factor
         self.int_rate = int_rate
-        self.term = term  # not needed for payments, which stop once the balance is cleared
+        self.term, self.issue_month = term, issue_month  # not needed for payments
         self.device = device
         self.scaling_factor = scaling_factor
 

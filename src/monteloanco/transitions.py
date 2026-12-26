@@ -120,6 +120,41 @@ class LumpSumNet(nn.Module):
         return torch.distributions.Beta(*self.log_shape.exp())
 
 
+class CalendarNet(nn.Module):
+    """
+    Good and bad times shared by all loans: offsets by calendar quarter to the same two
+    chances as AgeEffectNet. They follow an AR(1) process, so persist but return to 0.
+
+    Quarters up to the snapshot are learned from every loan paying at the time, as a mean
+    and spread. Later quarters are drawn from the process.
+    """
+
+    def __init__(self, n_quarters: int):
+        super().__init__()
+        self.log_sd = nn.Parameter(torch.full((2,), 0.2).log())
+        self.logit_persistence = nn.Parameter(torch.full((2,), 2.))
+        self.mean = nn.Parameter(torch.zeros(n_quarters, 2))
+        self.log_spread = nn.Parameter(torch.full((n_quarters, 2), 0.1).log())
+
+    def covariance(self):
+        """Prior covariance of the learned quarters, for each of the two chances: (2, n_quarters, n_quarters)."""
+        quarter = torch.arange(len(self.mean), device=self.mean.device).float()
+        apart = (quarter.unsqueeze(0) - quarter.unsqueeze(1)).abs()
+        variance = (2 * self.log_sd).exp().view(2, 1, 1)
+        correlation = torch.sigmoid(self.logit_persistence).view(2, 1, 1) ** apart
+        return variance * (correlation + 1e-4 * torch.eye(len(quarter), device=quarter.device))
+
+    def sample_paths(self, n_paths, n_quarters):
+        """Independent draws of the offsets in every quarter from the first: (n_paths, n_quarters, 2)."""
+        known = self.mean + self.log_spread.exp() * torch.randn(n_paths, *self.mean.shape, device=self.mean.device)
+        persistence, sd = torch.sigmoid(self.logit_persistence), self.log_sd.exp()
+        path = list(known.unbind(1))
+        while len(path) < n_quarters:
+            shock = sd * (1 - persistence ** 2).sqrt() * torch.randn_like(path[-1])
+            path.append(persistence * path[-1] + shock)
+        return torch.stack(path, 1)
+
+
 # The hand-set matrix every offset is added to. It is never trained: the decoder's bias
 # learns how the portfolio's average differs from it.
 Template.DEMO_LOGITS = Template.probs_to_logits(Template.DEMO_PROBS)

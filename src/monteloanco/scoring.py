@@ -41,7 +41,7 @@ def transition_probs(loans, known_outcomes=False, month=12, device='cpu'):
 
 @torch.no_grad()
 def default_probability(loans, known_outcomes=False, months=12, device='cpu'):
-    """Probability that each loan is charged off within `months` of being issued."""
+    """Probability that each loan is charged off within `months` of being issued, in average times."""
     logits, age_offsets = _logits(loans, known_outcomes, device, months)
     current = current_log_probs(logits, age_offsets).exp()
     return state_distributions(torch.softmax(logits, -1), current, months)[:, -1, 6:].sum(-1)

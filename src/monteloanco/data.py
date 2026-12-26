@@ -27,6 +27,9 @@ DEFAULT_FEATURES = ('sub_grade', 'term_60', 'log_amount')
 
 HOLDOUT_START = '2018-01-01'
 
+FIRST_YEAR = 2007  # issue months and calendar quarters are counted from January of this year
+N_QUARTERS = 49    # quarters to the snapshot, 2007 Q1 to 2019 Q1
+
 
 # loan_status in the snapshot, as an index into portfolio.STATUSES
 STATUS_CODES = {
@@ -92,13 +95,19 @@ def loan_tensors(loans, device='cpu', n_sims=1):
     def column(name):
         return torch.tensor(loans[name].values).repeat(n_sims).to(device)
 
-    return dict(
+    tensors = dict(
         installments=column('installment'),
         loan_amnt=column('loan_amnt'),
         int_rate=column('int_rate'),
         num_timesteps=column('n_report_d'),
-        term=column('term_numeric'),
     )
+    # needed by the trained model, but not to simulate one fixed matrix
+    if 'term_numeric' in loans:
+        tensors['term'] = column('term_numeric')
+    if 'issue_d' in loans:
+        months = (loans.issue_d.dt.year - FIRST_YEAR) * 12 + loans.issue_d.dt.month - 1
+        tensors['issue_month'] = torch.tensor(months.values.astype('int64')).repeat(n_sims).to(device)
+    return tensors
 
 
 def origination_tensor(loans, features, device='cpu', n_sims=1):
