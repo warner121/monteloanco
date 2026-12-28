@@ -190,3 +190,29 @@ def event_rates_by_age(loans, outcomes, status, ages=((1, 6), (7, 12), (13, 24),
 def simulated_profit(loans, outcomes):
     """Payments received over the observed months less the amount lent, (n_sims, n_loans)."""
     return outcomes['total_pre_chargeoff'] - loans['loan_amnt'].values
+
+
+def reprice(loans, int_rate):
+    """The same loans at another annual interest rate (%), with installments to match."""
+    monthly = int_rate / 1200
+    return loans.assign(int_rate=float(int_rate), installment=loans.loan_amnt * monthly / (1 - (1 + monthly) ** -loans.term_numeric))
+
+
+def profit_by_rate(loans, groups, rates, n_sims=20, seed=0):
+    """
+    Lifetime profit as a share of the amount lent, by group of loans (rows) and interest rate
+    charged (columns), simulated from origination data alone. Assumes the rate changes payments but
+    not who borrows or how they behave, and leaves out recoveries, funding and running costs.
+    """
+    table = {}
+    for rate in rates:
+        pyro.set_rng_seed(seed)  # the same good and bad times at every rate
+        priced = to_maturity(reprice(loans, rate))
+        profit = pd.Series(simulated_profit(priced, simulate_outcomes(priced, predict, n_sims)).mean(0), index=loans.index)
+        table[rate] = profit.groupby(groups, observed=True).sum() / loans.loan_amnt.groupby(groups, observed=True).sum()
+    return pd.DataFrame(table).rename_axis(columns='interest rate, %')
+
+
+def break_even_rates(profits):
+    """The rate at which each row of `profit_by_rate` crosses 0, or NaN if it doesn't within the rates tried."""
+    return profits.apply(lambda row: np.interp(0, row.values, row.index.astype(float), left=np.nan, right=np.nan), axis=1).rename('break-even rate, %')

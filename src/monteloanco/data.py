@@ -49,9 +49,14 @@ FEATURES = {
 }
 CREDIT_FILE = tuple(FEATURES)[list(FEATURES).index('income'):]
 
-# Interest rate is left out: it nearly repeats sub-grade, but Lending Club changed the rate it
-# charged each sub-grade, so using it in loans issued since 2016 understates high-risk losses.
-DEFAULT_FEATURES = ('sub_grade', 'term_60', 'log_amount', *CREDIT_FILE)
+# Sub-grade and interest rate are left out: both are Lending Club's own verdict on the borrower, which
+# another lender would not have. The interest rate still drives payments.
+DEFAULT_FEATURES = ('term_60', 'log_amount', *CREDIT_FILE)
+
+# Forecasts of the existing book add sub-grade, as a lender knows the grades it gave its own loans.
+# Interest rate is still left out: it nearly repeats sub-grade, but Lending Club changed the rate it
+# charged each sub-grade, so using it understates high-risk losses.
+FORECAST_FEATURES = ('sub_grade', *DEFAULT_FEATURES)
 
 HOLDOUT_START = '2018-01-01'
 
