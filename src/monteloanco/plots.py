@@ -3,9 +3,11 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import seaborn as sns
-from scipy.special import logit
 
+from .data import FIRST_YEAR
+from .scoring import up_to_date_chances
 from .simulation import reconstruct
+from .training import trained_networks
 
 
 def interpolate_payments(loan):
@@ -77,15 +79,51 @@ def plot_payments(loans, n_sims=50, device='cpu'):
     plt.show()
 
 
-def plot_score_by_profit(loans, min_months=60):
-    """Distribution of the default score, coloured by gross profit on loans observed long enough."""
-    mature = loans[loans.n_report_d >= min_months]
-    profit = mature.total_pre_chargeoff - mature.loan_amnt
-    sns.displot(
-        x=logit(mature.score).rename('logit_score'),
-        hue=pd.cut(profit, bins=20).rename('gross_profit_bin'),
-        kind='hist', palette='vlag_r', height=5, aspect=1.5,
-    )
+def plot_exact_and_simulated(chances):
+    """Chance of each last payment month, by status, from `exact_and_simulated_chances`: exact lines, simulated dots."""
+    statuses = chances.index.unique('status')
+    fig, axes = plt.subplots(1, len(statuses), figsize=(3 * len(statuses), 3))
+    for ax, status in zip(axes, statuses):
+        by_month = chances.xs(status, level='status')
+        ax.plot(by_month.index, by_month.exact, label='exact')
+        ax.plot(by_month.index, by_month.simulated, '.', label='simulated')
+        ax.set(title=status, xlabel='last payment month')
+    axes[0].set_ylabel('chance')
+    axes[0].legend()
+    plt.tight_layout()
+    plt.show()
+
+
+def plot_age_effect(loans):
+    """Average monthly chance that an up-to-date loan pays off, or falls into arrears, by age and term."""
+    fig, axes = plt.subplots(1, 2, figsize=(12, 3))
+    for term, group in loans.groupby('term_numeric'):
+        chances = up_to_date_chances(group, int(term)).mean(0)
+        for ax, state, title in zip(axes, (0, 2), ('Pays off early', 'Falls into arrears')):
+            ax.plot(range(1, int(term) + 1), chances[1:, state], label=f'{term:.0f} months')
+            ax.set(title=title, xlabel='loan age, months', ylabel='chance each month')
+    for ax in axes:
+        ax.set_ylim(bottom=0)
+    axes[0].legend(title='term')
+    plt.tight_layout()
+    plt.show()
+
+
+def plot_quarterly_effects():
+    """Good and bad times, and good and bad vintages, as multiples of normal odds with 90% ranges."""
+    networks = trained_networks()
+    calendar, vintages = networks['calendar'], networks['vintages']
+    panels = [('Paying off, by quarter', calendar, 0), ('Arrears, by quarter', calendar, 1), ('Arrears, by quarter of issue', vintages, 0)]
+    fig, axes = plt.subplots(1, 3, figsize=(15, 3))
+    for ax, (title, effect, column) in zip(axes, panels):
+        mean = effect.mean.detach()[:, column].numpy()
+        width = 1.645 * effect.log_spread.detach().exp()[:, column].numpy()
+        year = FIRST_YEAR + np.arange(len(mean)) / 4
+        ax.plot(year, np.exp(mean))
+        ax.fill_between(year, np.exp(mean - width), np.exp(mean + width), alpha=0.3)
+        ax.axhline(1, color='grey', linewidth=0.5)
+        ax.set(title=title, ylabel='times normal odds')
+    plt.tight_layout()
     plt.show()
 
 

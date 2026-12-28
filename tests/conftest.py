@@ -38,7 +38,7 @@ def pytest_collection_modifyitems(items):
 def all_loans():
     path = ROOT / 'training.jsonl.gz'
     if not path.exists():
-        pytest.fail(f'{path} is missing: run 01_dataprep.ipynb to create it')
+        pytest.fail(f'{path} is missing: run 01_data.ipynb to create it')
     return load_loans(path)
 
 

@@ -102,7 +102,7 @@ def load_params(path='param_store.pt', device='cpu'):
         saved = torch.load(path, map_location=torch.device(device), weights_only=True)
         features, params = saved['features'], saved['params']
     except (KeyError, pickle.UnpicklingError) as error:
-        raise ValueError(f'{path} is from an older version of the model: retrain with 03_model.ipynb') from error
+        raise ValueError(f'{path} is from an older version of the model: retrain with 04_train.ipynb') from error
     for name, value in params.items():
         pyro.param(name, value)
     _trained['features'] = tuple(features)
