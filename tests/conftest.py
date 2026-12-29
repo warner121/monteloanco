@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pyro
 import pytest
 
-from monteloanco.data import load_loans, split_by_issue_date
+from monteloanco.data import load_sample, split_by_issue_date
 from monteloanco.simulation import (
     compare_outcomes, compare_status, predict, reconstruct, simulate_outcomes, simulate_prior,
 )
@@ -36,10 +36,10 @@ def pytest_collection_modifyitems(items):
 
 @pytest.fixture(scope='session')
 def all_loans():
-    path = ROOT / 'training.jsonl.gz'
+    path = ROOT / 'all_loans.jsonl.gz'
     if not path.exists():
         pytest.fail(f'{path} is missing: run 01_data.ipynb to create it')
-    return load_loans(path)
+    return load_sample(path=path)
 
 
 @pytest.fixture(scope='session')

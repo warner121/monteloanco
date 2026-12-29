@@ -2,7 +2,7 @@
 
 **Goal:** represent each loan by a transition matrix, not a 1D credit score, so that simulating it reproduces long-term repayment and gives dollar profit with uncertainty.
 
-**Now:** one Pyro model that simulates loans from term, amount and 12 credit file fields, and projects open loans to maturity (all six steps below). It is trained on all 1,765,426 loans issued before 2018, and checked on loans issued in 2018. `training.jsonl.gz` is a sample of 100,000 loans for tests and notebooks, and `all_loans.jsonl.gz` holds every loan.
+**Now:** one Pyro model that simulates loans from term, amount and 12 credit file fields, and projects open loans to maturity (all six steps below). It is trained on all 1,765,426 loans issued before 2018, and checked on loans issued in 2018. `all_loans.jsonl.gz` holds every loan, and `load_sample` draws a fixed 100,000 from it for tests and notebooks.
 
 **No waiting for loans to mature:** there is no good/bad cut-off anywhere. Each loan is trained on and checked against wherever it had got to at the March 2019 snapshot, over exactly the months it was observed (3 or more). `HOLDOUT_START` sets the split and can move freely.
 
@@ -71,7 +71,7 @@ Each should beat the last on the temporal holdout.
 - `explain.py`: one loan at a time, every way it could have reached its outcomes, and the likelihood checked against simulation.
 - `data.py`, `training.py`, `scoring.py`, `plots.py`: everything else the notebooks use.
 - Notebooks tell the story in order: `01_data`, `02_loan_as_matrix`, `03_learning_from_outcomes` (the likelihood, on one real loan), `04_train`, `05_validate` (2018 loans), `06_score_applications` (ranking and pricing), `07_forecast_portfolio`. `01` overwrites the data files and `04` both single sets of weights, but not the ensemble.
-- Data and weights are not in git. `01` needs the Kaggle CSV in `../lendingclub/`; the tests need `training.jsonl.gz`, and training needs `all_loans.jsonl.gz`. `param_store.pt` holds the scorecard, decoder, shared effects and guide network, and the names of the features they use, and works on any loans in any order.
+- Data and weights are not in git. `01` needs the Kaggle CSV in `../lendingclub/`; everything else needs `all_loans.jsonl.gz`. The "100,000 sample" is drawn from it by `load_sample`, always the same loans. `param_store.pt` holds the scorecard, decoder, shared effects and guide network, and the names of the features they use, and works on any loans in any order.
 
 ## Commands
 - `uv run jupyter lab`
