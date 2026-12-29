@@ -1,4 +1,7 @@
-"""Preparing the Lending Club snapshot and loading the samples derived from it."""
+"""Preparing the Lending Club snapshot, and loading all of it or a fixed sample."""
+import gzip
+from io import StringIO
+
 import numpy as np
 import pandas as pd
 import torch
@@ -119,9 +122,21 @@ def prepare_snapshot(df):
     return df
 
 
-def load_loans(path='training.jsonl.gz'):
-    """Load a loan sample."""
+def load_loans(path='all_loans.jsonl.gz'):
+    """Load every loan."""
     return pd.read_json(path, lines=True, convert_dates=['issue_d'])
+
+
+def load_sample(n=100_000, path='all_loans.jsonl.gz', seed=42):
+    """
+    Load `n` loans drawn at random, for the tests and the notebooks that inspect results. Always the
+    same ones, and in the same order, for a given file and seed. Only these are parsed, as
+    parsing every loan is slow. Changing the defaults changes every result in AGENTS.md.
+    """
+    with gzip.open(path, 'rt') as file:
+        lines = file.readlines()
+    rows = pd.Series(range(len(lines))).sample(n, random_state=seed)
+    return load_loans(StringIO(''.join(lines[row] for row in rows)))
 
 
 def split_by_issue_date(loans, holdout_start=HOLDOUT_START):
