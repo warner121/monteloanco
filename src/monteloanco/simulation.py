@@ -9,7 +9,7 @@ from .data import loan_tensors, observed_outcomes, origination_tensor, outcome_t
 from .likelihood import sample_known_path
 from .model import guide, model, monthly_offsets, observation_std, quarters_issued, quarters_needed, scaled
 from .portfolio import CHARGED_OFF, STATE_STATUS, STATUSES, Portfolio
-from .training import trained_features, trained_networks
+from .training import load_params, trained_features, trained_networks
 from .transitions import Template, construct_transition_logits
 
 
@@ -124,6 +124,33 @@ def simulate_outcomes(loans, simulator=predict, n_sims=100, device='cpu', max_ro
         ):
             outcomes[name].append(values.view(n, len(loans)).cpu().numpy())
     return {name: np.concatenate(values) for name, values in outcomes.items()}
+
+
+def simulate_ensemble(loans, simulator, paths, n_sims=200, **kwargs):
+    """
+    As `simulate_outcomes`, with `n_sims` shared equally between the saved weights in `paths`, so the
+    range also covers how much separately trained models disagree. Rows are in order of `paths`.
+    The last of them stay loaded.
+    """
+    if not paths or n_sims % len(paths):
+        raise ValueError(f'n_sims must be a multiple of the number of weights, {len(paths)}')
+    members = []
+    for path in paths:
+        load_params(path)
+        members.append(simulate_outcomes(loans, simulator, n_sims // len(paths), **kwargs))
+    return {name: np.concatenate([member[name] for member in members]) for name in members[0]}
+
+
+def range_by_source(totals, n_members):
+    """
+    Spread of a simulated total from `simulate_ensemble`, split by source. `economy and chance` is the
+    average spread within one model. `model` is the spread between models' averages, less what
+    chance alone would give with this many simulations. Standard deviations, and both combined.
+    """
+    members = np.asarray(totals).reshape(n_members, -1)
+    within = members.var(axis=1, ddof=1).mean()
+    between = max(members.mean(axis=1).var(ddof=1) - within / members.shape[1], 0.)
+    return pd.Series({'economy and chance': within ** 0.5, 'model': between ** 0.5, 'both': (within + between) ** 0.5})
 
 
 def compare_outcomes(loans, outcomes, interval=0.9, seed=0):

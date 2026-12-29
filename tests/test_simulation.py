@@ -14,8 +14,8 @@ from monteloanco.model import model, observation_std, scaled
 from monteloanco.portfolio import CHARGED_OFF, N_STATES, STATE_STATUS, STATUSES, Portfolio
 from monteloanco.recoveries import expected_recoveries, fit_recoveries
 from monteloanco.scoring import default_probability, loan_embeddings
-from monteloanco.simulation import event_rates_by_age, project, simulate_matrix, simulate_outcomes, simulated_profit
-from monteloanco.training import build_networks, trained_features, trained_networks
+from monteloanco.simulation import event_rates_by_age, project, range_by_source, simulate_ensemble, simulate_matrix, simulate_outcomes, simulated_profit
+from monteloanco.training import build_networks, save_params, trained_features, trained_networks
 from monteloanco.transitions import AgeEffectNet
 
 OUTCOMES = ['total_pre_chargeoff', 'last_pymnt_amnt']
@@ -126,6 +126,20 @@ def test_recession_raises_charge_offs(trained):
         paid.append(outcomes['total_pre_chargeoff'].sum())
     assert rate[1] / rate[0] == pytest.approx(2, rel=0.15)
     assert paid[1] < paid[0]
+
+
+def test_ensemble_adds_model_uncertainty(trained, tmp_path):
+    """Pooling identical models should add almost no spread, and shifting one's results should show up as the model's."""
+    loans, paths = trained.loans.head(500), [tmp_path / '1.pt', tmp_path / '2.pt']
+    for path in paths:
+        save_params(path)
+    pyro.set_rng_seed(0)
+    total = simulate_ensemble(loans, project, paths, n_sims=100)['total_pre_chargeoff'].sum(1)
+    assert len(total) == 100
+    same = range_by_source(total, 2)
+    assert same['model'] < same['economy and chance']
+    total[50:] += 10 * total.std()
+    assert range_by_source(total, 2)['model'] > 5 * same['economy and chance']
 
 
 def test_recoveries(all_loans, reconstructed):
