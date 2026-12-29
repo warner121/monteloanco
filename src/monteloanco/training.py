@@ -1,11 +1,12 @@
 """Fitting the model, and saving and loading what it learned."""
 import pickle
+from pathlib import Path
 
 import pyro
 import torch
 from tqdm.auto import tqdm
 
-from .data import DEFAULT_FEATURES, N_QUARTERS, loan_tensors, origination_tensor, outcome_tensors
+from .data import DEFAULT_FEATURES, FORECAST_FEATURES, N_QUARTERS, loan_tensors, origination_tensor, outcome_tensors
 from .model import OutcomeEncoderNet, ScorecardNet, guide, model, quarters_issued
 from .transitions import AgeEffectNet, CalendarNet, EmbeddingDecoderNet, LumpSumNet, VintageNet
 
@@ -21,6 +22,13 @@ FINAL_LR = 0.005
 # loans, noise in early quarters with few loans would otherwise make the swings far too large.
 MAX_EVIDENCE = 100_000
 
+# Settings of each model in the forecast ensemble. Most differ only in the loans they see and their
+# random start. The rest vary settings that are a matter of judgement: MAX_EVIDENCE matters most.
+ENSEMBLE = [{'seed': seed} for seed in range(1, 9)] + [
+    {'seed': 11, 'embedding_size': 2}, {'seed': 12, 'embedding_size': 6},
+    {'seed': 13, 'max_evidence': 30_000}, {'seed': 14, 'max_evidence': 300_000}]
+ENSEMBLE_FOLDER = 'forecast_ensemble'
+
 
 def build_networks(n_features, embedding_size, device='cpu', n_vintages=N_QUARTERS):
     return {
@@ -35,7 +43,7 @@ def build_networks(n_features, embedding_size, device='cpu', n_vintages=N_QUARTE
 
 
 def train(loans, num_iterations, features=DEFAULT_FEATURES, lr=0.03, batch_size=5_000, embedding_size=3,
-          device='cpu', seed=None, progress=True):
+          device='cpu', seed=None, progress=True, max_evidence=MAX_EVIDENCE):
     """
     Fit the model with SVI on random batches of loans, replacing anything in the pyro
     param store. The learning rate falls to FINAL_LR of `lr` by the end. Returns the loss per
@@ -55,7 +63,7 @@ def train(loans, num_iterations, features=DEFAULT_FEATURES, lr=0.03, batch_size=
     svi = pyro.infer.SVI(model=model, guide=guide, optim=optim, loss=pyro.infer.Trace_ELBO())
     x = origination_tensor(loans, features, device)
     n = len(loans)
-    n_total = min(n, MAX_EVIDENCE)
+    n_total = min(n, max_evidence)
 
     losses = []
     with tqdm(total=num_iterations, desc='Steps', disable=not progress) as bar:
@@ -67,6 +75,30 @@ def train(loans, num_iterations, features=DEFAULT_FEATURES, lr=0.03, batch_size=
             bar.set_postfix(loss=f'{losses[-1]:.4g}')
             bar.update(1)
     return losses
+
+
+def train_ensemble(loans, folder=ENSEMBLE_FOLDER, num_iterations=2_000, **kwargs):
+    """
+    Train a forecast model for each entry in ENSEMBLE and save them in `folder`, skipping any already
+    there. Each sees as many loans as given, drawn at random with replacement, from its own random
+    start. How much they disagree shows how far a forecast depends on the loans that happened to
+    be seen, on chance in training, and on settings that are a matter of judgement.
+    """
+    Path(folder).mkdir(exist_ok=True)
+    for number, settings in enumerate(ENSEMBLE, start=1):
+        path = Path(folder) / f'{number:02}.pt'
+        if not path.exists():
+            resampled = loans.sample(len(loans), replace=True, random_state=settings['seed']).reset_index(drop=True)
+            train(resampled, num_iterations, features=FORECAST_FEATURES, **settings, **kwargs)
+            save_params(path)
+
+
+def ensemble_paths(folder=ENSEMBLE_FOLDER):
+    """The saved weights of every model in the ensemble."""
+    paths = sorted(Path(folder).glob('*.pt'))
+    if len(paths) != len(ENSEMBLE):
+        raise FileNotFoundError(f'{folder} holds {len(paths)} of {len(ENSEMBLE)} models: run train_ensemble in 04_train.ipynb')
+    return paths
 
 
 def trained_features():
