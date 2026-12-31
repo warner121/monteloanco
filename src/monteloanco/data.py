@@ -9,7 +9,7 @@ import torch
 LOAN_COLUMNS = [
     'id', 'loan_amnt', 'int_rate', 'installment', 'n_report_d', 'total_pre_chargeoff', 'last_pymnt_amnt',
     'last_pymnt_month', 'loan_status', 'issue_d', 'term_numeric', 'grade', 'sub_grade', 'out_prncp',
-    'unpaid_principal', 'net_recoveries',
+    'unpaid_principal', 'net_recoveries', 'total_rec_late_fee', 'total_rec_int',
     # credit file at the time of application
     'annual_inc', 'dti', 'emp_years', 'home_ownership', 'fico_range_low', 'credit_age', 'acc_open_past_24mths',
     'num_tl_op_past_12m', 'mort_acc', 'revol_bal', 'bc_util', 'total_bal_ex_mort',
@@ -177,9 +177,10 @@ def origination_tensor(loans, features, device='cpu', n_sims=1):
 
 def observed_outcomes(loans):
     """
-    The four outcomes the model is trained on, on the simulator's terms: a last payment
+    The six outcomes the model is trained on, on the simulator's terms: a last payment
     after the observed months counts in the final one, loans that never paid have a last
-    payment month of 0, and status is an index into STATUSES.
+    payment month of 0, and status is an index into STATUSES. Late fees count
+    only as paid or not, as their size says little more. Interest is the total received.
     """
     status = loans.loan_status.str.removeprefix('Does not meet the credit policy. Status:').map(STATUS_CODES)
     if status.isna().any():
@@ -190,6 +191,8 @@ def observed_outcomes(loans):
         'last_pymnt_amnt': loans.last_pymnt_amnt,
         'last_pymnt_month': loans[['last_pymnt_month', 'n_report_d']].min(axis=1).mask(never_paid, 0),
         'status': status.astype(int),
+        'paid_late_fee': loans.total_rec_late_fee > 0.01,  # smaller amounts are rounding
+        'interest_paid': loans.total_rec_int,
     })
 
 

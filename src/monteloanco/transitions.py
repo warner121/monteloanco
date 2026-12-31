@@ -134,6 +134,73 @@ class LumpSumNet(nn.Module):
         return torch.distributions.Beta(*self.log_shape.exp())
 
 
+class ArrearsSignsNet(nn.Module):
+    """
+    What past arrears leave behind, shared by all loans, so that those since caught up can be seen.
+
+    Late fees: the chance that a payment made while behind includes one, by how many installments
+    behind. Few loans one behind have paid a fee, as many are only days late, but most of those further
+    behind have. Months without a payment bring no fee, as only fees received are seen. Fees became far
+    more common in January 2015 and again in July 2017: among similar loans charged off, the share that had
+    paid one went from about 15% to 40%, then 80%. So the chances differ between these periods. With one
+    for all time, the rise was taken for a rise in arrears.
+
+    Interest: how far interest received differs from what the path implies, in days of interest on
+    the amount lent. It depends on where the last payment leaves the loan, and is a mix of two parts:
+      - Close to schedule. Interest runs to the day, and four in five up-to-date loans have paid every
+        installment on its due date, so differ by exactly 2, 4 or 5 days, most likely from the day they
+        were funded. Hardly any of those have paid a late fee, so only loans never behind have these
+        narrow peaks. Loans that were behind are spread around the same dates, never above them: any
+        more interest must come from the months behind.
+      - Other causes, such as how the loan was set up or paying extra. These are exactly as likely
+        whether or not a loan was behind. When the two could differ, extra interest that
+        the months behind did not explain was still taken as a sign of arrears.
+    """
+
+    FEE_PERIODS = (96, 126)  # months since January 2007 in which the second and third periods start
+    # by where the last payment left the loan
+    UP_TO_DATE, BEHIND, SETTLED = 0, 1, 2
+    MIN_SPREAD = 0.02  # in days, as installments are rounded to the cent
+    MAX_SPREAD = (3., 10., 8.)  # of the part close to schedule, for loans that were behind
+    ANYTHING = (-10., 40.)  # mean and spread of a last, fixed part, for the few loans nothing else explains
+
+    def __init__(self):
+        super().__init__()
+        # by period, then 1 to 4 installments behind
+        self.logit_fee_chances = nn.Parameter(torch.tensor([[-3., -2., -1., -1.], [-2., -1., 0., 0.], [-2., 0., 1., 1.]]))
+        # close to schedule, by whether ever behind, then where the last payment left the loan.
+        # A payment can't leave a loan BEHIND if it never was, so that mix is never used.
+        self.days = nn.Parameter(torch.tensor([[[-5., -4., -2., -2.], [-5., -4., -2., -2.], [-4., -2., 0., 0.]],
+                                               [[-4., -2., -1., -0.5], [-27., -20., -12., -2.], [-8., -3., -1., -0.5]]]))
+        self.log_spread = nn.Parameter(torch.tensor([[[0.1, 0.1, 0.1, 1.5], [0.1, 0.1, 0.1, 1.5], [0.1, 0.1, 0.1, 3.]],
+                                                     [[1., 1., 0.5, 2.], [4., 6., 6., 2.], [5., 2., 1., 3.]]]).log())
+        self.logits = nn.Parameter(torch.zeros(2, 3, 4))
+        # other causes
+        self.other_days = nn.Parameter(torch.tensor([[1., 6., -6.], [1., 6., -6.], [2., 9., -8.]]))
+        self.other_log_spread = nn.Parameter(torch.tensor([[1.5, 3., 8.], [3., 6., 8.], [3., 8., 12.]]).log())
+        self.other_logits = nn.Parameter(torch.tensor([0., 0., 0., -2.]).repeat(3, 1))
+        self.logit_other = nn.Parameter(torch.full((3,), -1.))
+
+    def fee_chance(self, month):
+        """Chance that a payment in each calendar month, counted from January 2007, includes a late fee, by the state before it: (*month.shape, 7)."""
+        period = sum((month >= start).long() for start in self.FEE_PERIODS)
+        return nn.functional.pad(torch.sigmoid(self.logit_fee_chances), (2, 1))[period]
+
+    def interest_noise(self, was_behind, where):
+        """Distribution of the difference in days, for a loan left UP_TO_DATE, BEHIND or SETTLED."""
+        days, spread = self.days[int(was_behind), where], self.log_spread[int(was_behind), where].exp()
+        if was_behind:
+            days, spread = days.clamp(max=0.), spread.clamp(max=self.MAX_SPREAD[where])
+        mean, wide = days.new_tensor(self.ANYTHING).split(1)
+        other = self.logit_other[where]
+        return torch.distributions.MixtureSameFamily(
+            torch.distributions.Categorical(logits=torch.cat([
+                nn.functional.logsigmoid(-other) + torch.log_softmax(self.logits[int(was_behind), where], 0),
+                nn.functional.logsigmoid(other) + torch.log_softmax(self.other_logits[where], 0)])),
+            torch.distributions.Normal(torch.cat([days, self.other_days[where], mean]),
+                                       torch.cat([spread, self.other_log_spread[where].exp(), wide]) + self.MIN_SPREAD))
+
+
 class QuarterlyEffectNet(nn.Module):
     """
     Offsets by calendar quarter to one or more chances, shared by all loans. They follow an

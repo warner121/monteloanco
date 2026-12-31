@@ -2,7 +2,11 @@
 
 **Goal:** represent each loan by a transition matrix, not a 1D credit score, so that simulating it reproduces long-term repayment and gives dollar profit with uncertainty.
 
-**Now:** one Pyro model that simulates loans from term, amount and 12 credit file fields, and projects open loans to maturity (all six steps below). It is trained on all 1,765,426 loans issued before 2018, and checked on loans issued in 2018. `all_loans.jsonl.gz` holds every loan, and `load_sample` draws a fixed 100,000 from it for tests and notebooks.
+**Detecting past arrears is a core aim**, not a detail. A loan that fell behind and caught up ends with the same status as one that never struggled, and a good/bad score treats them alike. The matrix can tell them apart, through the arrears, extra interest and late fees along the way. These speak to affordability: whether a borrower could keep up without difficulty, not only whether the lender was repaid. UK rules (the FCA's CONC 5.2A) require lenders to assess affordability as well as credit risk.
+- Judge every change on how well it finds past arrears, as well as on payments and charge-offs. Don't trade this away for speed: hours of training, or a GPU, are worth it.
+- Arrears found by the model are evidence of possible difficulty, not proof. It sees no income or spending after the loan is issued, and the data is from the US.
+
+**Now:** one Pyro model, trained separately for scoring, forecasting and finding past arrears. It simulates loans from term, amount and 12 credit file fields, and projects open loans to maturity (all six steps below). It is trained on all 1,765,426 loans issued before 2018, and checked on loans issued in 2018. `all_loans.jsonl.gz` holds every loan, and `load_sample` draws a fixed 100,000 from it for tests and notebooks.
 
 **No waiting for loans to mature:** there is no good/bad cut-off anywhere. Each loan is trained on and checked against wherever it had got to at the March 2019 snapshot, over exactly the months it was observed (3 or more). `HOLDOUT_START` sets the split and can move freely.
 
@@ -13,7 +17,7 @@ z       ~ Normal(f(origination data), 1)    # 3 numbers per loan. f is the score
 matrix  = hand-set matrix + decoder(z)      # decoder shared by all loans
 age effect = average curve + shift(z)    # high-risk loans fall into arrears sooner
 shared by all loans: lump sums, good and bad times by calendar quarter, and by quarter of issue
-outcomes ~ likelihood(matrix, shared effects)    # sums over paths, samples none
+outcomes ~ likelihood(matrix, shared effects)    # sums over paths, samples none. Arrears model: also late fees and interest
 guide:  q(z | origination data, outcomes)   # one network shared by all loans
 ```
 
@@ -27,12 +31,19 @@ The age effect changes an up-to-date loan's chances of paying off and of falling
 
 **Sets of weights:** `param_store.pt` is trained on loans issued before `HOLDOUT_START`, and is the only one that may be tested on later loans. `forecast_params.pt` is trained on every loan, for projecting existing loans. They also use different inputs: `DEFAULT_FEATURES` leaves out sub-grade, as another lender would not have it, and `FORECAST_FEATURES` adds it, as a lender knows the grades of its own book. Each file records its inputs.
 
+**Arrears model:** `arrears_params.pt` is trained with `learn_arrears=True` on every loan, and `past_arrears` uses it to give each loan's chance of ever having been behind. `arrears_test_params.pt` is the same trained on loans issued before `HOLDOUT_START`, for testing only. They learn from two more outcomes, which show arrears that a loan has since caught up:
+- **Late fees**, as paid or not. The chance that a payment includes one depends on how many installments behind the loan is, and on the period: fees became far more common in January 2015 and again in July 2017. Among similar charged-off loans the share that had paid one went from about 15% to 40%, then 80%. Single chances are poorly pinned down, so don't quote them.
+- **Interest received**, in days of interest on the amount lent. Four in five up-to-date loans paid exactly on schedule, to the day, and 0.2% of those had paid a late fee, against 9% of the rest. Each month behind adds about a day for each installment missed. Other causes of extra interest are held equally likely whether or not a loan was behind. When they could differ, 11% of loans with no fee were marked as ever behind instead of 6%.
+
+**Why it is separate:** both signals pull charge-offs down. On matured loans projected from month 12, 12 models gave 11.1-11.5% without them and 10.2-10.8% with them, against 11.9% actual, so forecasts came out too optimistic. Without `learn_arrears` the likelihood is the same as before they were added, and several times faster.
+
 **Forecast ensemble:** `forecast_ensemble/` holds 12 models, listed in `ENSEMBLE` in `training.py`, and portfolio forecasts pool their simulations with `simulate_ensemble`. All use `FORECAST_FEATURES`, each on its own resample of every loan. The last 4 also vary the embedding size and `MAX_EVIDENCE`. `forecast_params.pt` is a single model, for looking at loans one at a time.
 
 | Question | Use |
 |---|---|
 | How will a new application perform? | `predict`: the model alone |
 | What did a past loan's history look like? | `reconstruct`: the guide, then paths sampled to end in the known outcomes |
+| Did a loan ever fall behind? | `load_params('arrears_params.pt')`, then `past_arrears` |
 | How will an existing loan continue? | `project`: the guide, then simulate on from its known status and balance |
 | What would a recession do to existing loans? | `project(loans, recession=(1.4, 6))`: arrears at 1.4 times normal for 6 quarters |
 | What will be collected after charge-off? | `fit_recoveries`, then `simulate_recoveries` on projected outcomes |
@@ -62,22 +73,23 @@ Each should beat the last on the temporal holdout.
 - Notebooks only import, comment and chart. Logic belongs in `src/monteloanco/`.
 
 ## Layout
-- `transitions.py`: the 7 states' hand-set matrix, the decoder from embeddings to matrix offsets, and the three effects shared by all loans.
+- `transitions.py`: the 7 states' hand-set matrix, the decoder from embeddings to matrix offsets, the three effects shared by all loans, and `ArrearsSignsNet`, what late fees and interest say about past arrears.
 - `portfolio.py`: turns state transitions into payments, interest and balances. `payment_made` holds the payment rules, shared with the likelihood.
-- `likelihood.py`: exact probability of a loan's four outcomes given its matrix, summed over every possible path, so training samples no states. `sample_known_path` samples from those same paths.
+- `likelihood.py`: exact probability of a loan's outcomes given its matrix, summed over every possible path, so training samples no states. For the arrears model it also tracks whether a fee was paid and the months behind so far. `sample_known_path` samples from those same paths.
 - `model.py`: the Pyro model and guide, with the full generative story in comments.
-- `simulation.py`: `predict`, `reconstruct`, `project`, `to_maturity`, `profit_by_rate`, `simulate_prior` (untrained baseline), `simulate_matrix` (one fixed matrix), and comparison with actuals.
+- `simulation.py`: `predict`, `reconstruct`, `past_arrears`, `project`, `to_maturity`, `profit_by_rate`, `simulate_prior` (untrained baseline), `simulate_matrix` (one fixed matrix), and comparison with actuals.
 - `recoveries.py`: one curve for money collected after charge-off, fitted to past charge-offs. Separate from the Pyro model, so changing it needs no retraining.
 - `explain.py`: one loan at a time, every way it could have reached its outcomes, and the likelihood checked against simulation.
 - `data.py`, `training.py`, `scoring.py`, `plots.py`: everything else the notebooks use.
-- Notebooks tell the story in order: `01_data`, `02_loan_as_matrix`, `03_learning_from_outcomes` (the likelihood, on one real loan), `04_train`, `05_validate` (2018 loans), `06_score_applications` (ranking and pricing), `07_forecast_portfolio`. `01` overwrites the data files and `04` both single sets of weights, but not the ensemble.
+- Notebooks tell the story in order: `01_data`, `02_loan_as_matrix`, `03_learning_from_outcomes` (the likelihood, on one real loan), `04_train`, `05_validate` (2018 loans), `06_score_applications` (ranking and pricing), `07_forecast_portfolio`. `01` overwrites the data files and `04` both single sets of weights, but not the ensemble or arrears models.
 - Data and weights are not in git. `01` needs the Kaggle CSV in `../lendingclub/`; everything else needs `all_loans.jsonl.gz`. The "100,000 sample" is drawn from it by `load_sample`, always the same loans. `param_store.pt` holds the scorecard, decoder, shared effects and guide network, and the names of the features they use, and works on any loans in any order.
 
 ## Commands
 - `uv run jupyter lab`
-- `uv run pytest`: trains on 20,000 loans issued before 2018 and checks 5,000 issued since, about 40 seconds.
+- `uv run pytest`: trains on 20,000 loans issued before 2018 and checks 5,000 issued since, then does the same for an arrears model. About 5 minutes alongside other work.
 - Training on every loan issued before 2018 takes 2,000 steps, about 7 minutes on CPU, and `04_train` does it twice, for `param_store.pt` and `forecast_params.pt`, then 12 times for the ensemble (about an hour and a half, skipping models already in the folder; four at a time in separate processes took about 11 minutes per batch). The learning rate must end very low (`FINAL_LR`), or training stops short of the best fit and charge-offs come out lower. At 600 steps, runs from different random starts disagree by several points. No GPU is needed: steps use random batches of 5,000 loans, so more loans hardly change this.
-- `uv run pytest -m slow -s`: checks `param_store.pt` on every holdout loan, about 15 seconds. Never train those weights on loans issued since `HOLDOUT_START`. Failures are reported as they are, since they depend on those weights.
+- Each arrears model takes about 45 minutes, two at a time.
+- `uv run pytest -m slow -s`: checks `param_store.pt` and `arrears_test_params.pt` on every holdout loan, about 45 seconds. Never train either on loans issued since `HOLDOUT_START`. Failures are reported as they are, since they depend on those weights.
 
 Checks the fast run is known to fail are listed in `KNOWN_FAILURES` in `tests/conftest.py`. They are strict: when a change makes one pass, remove it from the list. Don't loosen tolerances to make a check pass.
 
@@ -104,7 +116,18 @@ These matter for young loans. Getting them wrong hardly shows on mature ones.
 | Late (actual 2.2%) | 2.8% | 2.2% | within 3 points | 2.2% |
 | Charged off (actual 1.8%) | 2.0% | 1.7% | within 3 points | 1.8% |
 
-`predict` fails 3 of the slow checks: error per loan for total payments (4.5% below untrained, not 5%) and for the last payment month (3.2%), and last payment coverage (narrowly). For a single loan it is only modestly more accurate than a sensible fixed matrix.
+`predict` fails 3 of the slow checks: error per loan for total payments (4.5% below untrained, not 5%) and for the last payment month (3.2%), and last payment coverage (narrowly). The arrears model fails one, late fees on 2018 loans. For a single loan it is only modestly more accurate than a sensible fixed matrix.
+
+**Past arrears** (31 December 2026), with `arrears_test_params.pt`, which has not seen 2018 loans:
+| | |
+|---|---|
+| Late fee hidden, how well the rest picks out who paid one (AUC): up-to-date 2018 loans | 0.89 (0.68 without interest) |
+| The same, paid-off 2018 loans | 0.80 |
+| 2018 loans that paid a late fee, predicted / actual | 1.1% / 1.5% |
+| Up-to-date 2018 loans that paid exactly on schedule, marked as ever behind | 0.2% |
+| Paid-off loans with no late fee, marked as ever behind: had a hardship plan / similar loans without | 29% / 7% |
+
+Hardship plans (10,917 loans, from 2017, all interest-only for 3 months) are in the Kaggle CSV, not in `all_loans.jsonl.gz`, and the model never sees them. With `arrears_params.pt`, 60% of loans that ended well have under a 5% chance of ever having been behind (76% of up-to-date loans with no fee, 49% of paid-off ones), and 4% have over 50%, half of which had paid a fee. Use 100 or more histories per loan for shares like these: 10 gave 65%.
 
 **Without sub-grade:** taking it out of `predict` made it transferable, at a cost. On the same loans, with sub-grade:
 | | With | Without |
@@ -183,7 +206,11 @@ Coverage includes the observation noise the model assumes (`OBSERVATION_STD`, $6
 - **Large one-off payments are too rare:** 1.1% of open 2018 loans last paid over 1.5 installments, against 0.4% simulated.
 - **Outcomes say little about one loan.** With one snapshot per loan, letting loans differ without origination data improved the held-out log likelihood by only 0.0016 per loan. So a projection depends mostly on a loan's inputs, status, balance and age.
 - Recoveries are assumed unchanged in a recession, when they would probably fall.
-- The likelihood leaves out extra interest from earlier, cured arrears, and lump sums by loans that were late at their last payment.
+- **The arrears model probably suspects too many loans.** Among up-to-date loans with 1 to 3 days of extra interest it expected 7-9% to have paid a late fee, when 3-5% had. Loans can pay extra interest for other reasons.
+- **It expects too few late fees on 2018 loans:** 1.1% against 1.5%, just outside the 25% allowed. Before the chance differed by period it was 0.9%.
+- **Late loans hardly ever recover in the scoring and forecast weights.** They project 96-97% of loans up to 30 days late to be charged off. From how many loans were at each stage of lateness, about 58% is right, and the arrears model gives about 60%. Only 1.3% of open loans are that late.
+- **Late fees and interest lower charge-offs, and why is not known.** It isn't chance, or the change in fees over time. Giving borrowers a chance of having stopped for good at the first missed payment made no difference, and 6 embedding numbers instead of 3 hardly any.
+- The likelihood leaves out lump sums by loans that were late at their last payment.
 
 ## Checks to add
 - Payoff and charge-off rates by vintage, simulated vs actual (by age is done).

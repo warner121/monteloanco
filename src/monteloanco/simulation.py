@@ -41,11 +41,34 @@ def reconstruct(loans, n_sims=1, device='cpu'):
     embeddings = guide(inputs, x, outcomes, **networks)
     logits = construct_transition_logits(networks['decoder'](embeddings))
     age_offsets = _known_offsets(networks, inputs, embeddings, n_sims)
-    path, lump_sums = sample_known_path(logits, age_offsets, networks['lump_sums'], **scaled(inputs, outcomes))
-    portfolio = Portfolio(**inputs, device=device, lump_sums=lump_sums)
+    path, lump_sums = sample_known_path(logits, age_offsets, networks['lump_sums'], networks.get('arrears_signs'), **scaled(inputs, outcomes))
+    signs = networks.get('arrears_signs')
+    portfolio = Portfolio(**inputs, device=device, lump_sums=lump_sums, fee_chance=signs.fee_chance if signs is not None else None)
     for states in path:
         portfolio.step(states)
     return portfolio
+
+
+def past_arrears(loans, n_sims=100, device='cpu', max_rows=200_000):
+    """
+    Each loan's chance of having been behind at any point before the snapshot, and the months it spent
+    behind on average, from reconstructed histories. Evidence of possible difficulty, not proof.
+    With fewer than 100 or so histories, small chances such as 5% can't be told from 0.
+    Needs weights trained with `learn_arrears`, such as arrears_params.pt.
+    """
+    if 'arrears_signs' not in trained_networks():
+        raise ValueError('These weights ignore late fees and interest, so miss most past arrears: load arrears_params.pt')
+    ever, months = np.zeros(len(loans)), np.zeros(len(loans))
+    chunk = max(1, max_rows // len(loans))
+    for start in range(0, n_sims, chunk):
+        n = min(chunk, n_sims - start)
+        states = torch.stack(reconstruct(loans, n_sims=n, device=device).hidden_states_history[1:]).view(-1, n, len(loans))
+        month = torch.arange(1, len(states) + 1, device=device).view(-1, 1, 1)
+        observed = month <= torch.tensor(loans.n_report_d.values.copy(), device=device)
+        behind = ((states >= 2) & (states < CHARGED_OFF) & observed).sum(0)
+        ever += (behind > 0).sum(0).cpu().numpy() / n_sims
+        months += behind.sum(0).cpu().numpy() / n_sims
+    return pd.DataFrame({'ever_behind': ever, 'months_behind': months}, index=loans.index)
 
 
 def to_maturity(loans, extra_months=12):
@@ -75,7 +98,7 @@ def project(loans, n_sims=1, device='cpu', extra_months=12, recession=None):
     logits = construct_transition_logits(networks['decoder'](embeddings))
     months = inputs['num_timesteps']
     age_offsets = _known_offsets(networks, inputs, embeddings, n_sims)
-    path, (lump_month, _) = sample_known_path(logits, age_offsets, networks['lump_sums'], **scaled(inputs, outcomes))
+    path, (lump_month, _) = sample_known_path(logits, age_offsets, networks['lump_sums'], networks.get('arrears_signs'), **scaled(inputs, outcomes))
     states = path[
         months - 1, torch.arange(len(months), device=device)]
     # where a sampled state disagrees with the known status, use the status
@@ -107,10 +130,10 @@ def simulate_prior(loans, n_sims=1, device='cpu'):
 
 def simulate_outcomes(loans, simulator=predict, n_sims=100, device='cpu', max_rows=100_000):
     """
-    Simulate the four outcomes in `observed_outcomes`, and the principal left unpaid, with
+    Simulate the six outcomes in `observed_outcomes`, and the principal left unpaid, with
     amounts in dollars, working in chunks to limit memory. Returns arrays of shape (n_sims, n_loans).
     """
-    outcomes = {'total_pre_chargeoff': [], 'last_pymnt_amnt': [], 'last_pymnt_month': [], 'status': [], 'unpaid_principal': []}
+    outcomes = {'total_pre_chargeoff': [], 'last_pymnt_amnt': [], 'last_pymnt_month': [], 'status': [], 'paid_late_fee': [], 'interest_paid': [], 'unpaid_principal': []}
     chunk = max(1, max_rows // len(loans))
     for start in range(0, n_sims, chunk):
         n = min(chunk, n_sims - start)
@@ -120,6 +143,8 @@ def simulate_outcomes(loans, simulator=predict, n_sims=100, device='cpu', max_ro
             ('last_pymnt_amnt', portfolio.get_last_payment() * portfolio.scaling_factor),
             ('last_pymnt_month', portfolio.get_last_payment_month()),
             ('status', portfolio.get_status()),
+            ('paid_late_fee', portfolio.get_paid_late_fee()),
+            ('interest_paid', portfolio.get_interest_paid() * portfolio.scaling_factor),
             ('unpaid_principal', portfolio.get_unpaid_principal() * portfolio.scaling_factor),
         ):
             outcomes[name].append(values.view(n, len(loans)).cpu().numpy())

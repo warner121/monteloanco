@@ -7,7 +7,7 @@ The notebooks tell the story in order:
 
 1. `01_data`: what one snapshot of 2.26 million Lending Club loans can tell us
 2. `02_loan_as_matrix`: why use a matrix instead of a score
-3. `03_learning_from_outcomes`: how four facts about a loan can train one
+3. `03_learning_from_outcomes`: how six facts about a loan can train one, and reveal past arrears
 4. `04_train`: training, and what the model learned
 5. `05_validate`: does it predict loans it has never seen, and where does it fail?
 6. `06_score_applications`: ranking and pricing new applications

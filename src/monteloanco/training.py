@@ -8,7 +8,7 @@ from tqdm.auto import tqdm
 
 from .data import DEFAULT_FEATURES, FORECAST_FEATURES, N_QUARTERS, loan_tensors, origination_tensor, outcome_tensors
 from .model import OutcomeEncoderNet, ScorecardNet, guide, model, quarters_issued
-from .transitions import AgeEffectNet, CalendarNet, EmbeddingDecoderNet, LumpSumNet, VintageNet
+from .transitions import AgeEffectNet, ArrearsSignsNet, CalendarNet, EmbeddingDecoderNet, LumpSumNet, VintageNet
 
 # Names of the FEATURES the parameters in the pyro param store were trained on
 _trained = {'features': None}
@@ -29,21 +29,26 @@ ENSEMBLE = [{'seed': seed} for seed in range(1, 9)] + [
     {'seed': 13, 'max_evidence': 30_000}, {'seed': 14, 'max_evidence': 300_000}]
 ENSEMBLE_FOLDER = 'forecast_ensemble'
 
+ARREARS_KEY = 'arrears_signs$$$logit_fee_chances'  # only in weights trained with `learn_arrears`
 
-def build_networks(n_features, embedding_size, device='cpu', n_vintages=N_QUARTERS):
-    return {
+
+def build_networks(n_features, embedding_size, device='cpu', n_vintages=N_QUARTERS, learn_arrears=False):
+    networks = {
         'decoder': EmbeddingDecoderNet(embedding_size).to(device),
         'scorecard': ScorecardNet(n_features, embedding_size).to(device),
         'age_effect': AgeEffectNet(embedding_size).to(device),
         'lump_sums': LumpSumNet().to(device),
         'calendar': CalendarNet(N_QUARTERS).to(device),
         'vintages': VintageNet(n_vintages).to(device),
-        'encoder': OutcomeEncoderNet(n_features, embedding_size).to(device),
+        'encoder': OutcomeEncoderNet(n_features, embedding_size, learn_arrears=learn_arrears).to(device),
     }
+    if learn_arrears:
+        networks['arrears_signs'] = ArrearsSignsNet().to(device)
+    return networks
 
 
 def train(loans, num_iterations, features=DEFAULT_FEATURES, lr=0.03, batch_size=5_000, embedding_size=3,
-          device='cpu', seed=None, progress=True, max_evidence=MAX_EVIDENCE):
+          device='cpu', seed=None, progress=True, max_evidence=MAX_EVIDENCE, learn_arrears=False):
     """
     Fit the model with SVI on random batches of loans, replacing anything in the pyro
     param store. The learning rate falls to FINAL_LR of `lr` by the end. Returns the loss per
@@ -51,6 +56,10 @@ def train(loans, num_iterations, features=DEFAULT_FEATURES, lr=0.03, batch_size=
 
     `features` names the origination data the scorecard sees, from data.FEATURES. With
     none, the model learns only the portfolio's average.
+
+    `learn_arrears` also learns from late fees and interest, to find past arrears that were caught
+    up. Use it for that only: a loan's few embedding numbers then have more to explain, and charge-offs come out
+    lower (10.4% against 11.3% on matured loans projected from month 12, when 11.9% were). It is also several times slower.
     """
     if seed is not None:
         pyro.set_rng_seed(seed)
@@ -58,7 +67,8 @@ def train(loans, num_iterations, features=DEFAULT_FEATURES, lr=0.03, batch_size=
     _trained['features'] = tuple(features)
 
     inputs, outcomes = loan_tensors(loans, device), outcome_tensors(loans, device)
-    networks = build_networks(len(features), embedding_size, device, n_vintages=quarters_issued(inputs))
+    networks = build_networks(len(features), embedding_size, device, n_vintages=quarters_issued(inputs),
+                              learn_arrears=learn_arrears)
     optim = pyro.optim.ClippedAdam({'lr': lr, 'lrd': FINAL_LR ** (1 / num_iterations)})
     svi = pyro.infer.SVI(model=model, guide=guide, optim=optim, loss=pyro.infer.Trace_ELBO())
     x = origination_tensor(loans, features, device)
@@ -113,7 +123,8 @@ def trained_networks():
     features, params = trained_features(), pyro.get_param_store()
     weight = params['decoder$$$linear.weight']
     with torch.random.fork_rng(devices=[]):  # initial weights are overwritten, so don't use up random numbers
-        networks = build_networks(len(features), weight.shape[1], weight.device, len(params['vintages$$$mean']))
+        networks = build_networks(len(features), weight.shape[1], weight.device, len(params['vintages$$$mean']),
+                                  learn_arrears=ARREARS_KEY in params)
     for name, net in networks.items():
         prefix = f'{name}$$$'
         net.load_state_dict({k.removeprefix(prefix): params[k].detach() for k in params if k.startswith(prefix)})
@@ -133,6 +144,9 @@ def load_params(path='param_store.pt', device='cpu'):
     try:
         saved = torch.load(path, map_location=torch.device(device), weights_only=True)
         features, params = saved['features'], saved['params']
+        params['vintages$$$mean']  # missing from older weights
+        if any(name.startswith('arrears_signs') for name in params) and params[ARREARS_KEY].dim() != 2:
+            raise KeyError(ARREARS_KEY)
     except (KeyError, pickle.UnpicklingError) as error:
         raise ValueError(f'{path} is from an older version of the model: retrain with 04_train.ipynb') from error
     for name, value in params.items():
