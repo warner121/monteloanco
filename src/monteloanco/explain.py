@@ -1,4 +1,4 @@
-"""One loan at a time: how its four outcomes are turned into a probability without sampling."""
+"""One loan at a time: how its outcomes are turned into a probability without sampling."""
 import pandas as pd
 import torch
 
@@ -21,9 +21,10 @@ def ways_to_last_payment(loan, probs=Template.DEMO_PROBS):
     Every way one loan (a table of one row) could have made its last payment when it did: the
     states just before and after, the chance of that path under `probs`, what would have been
     paid, and `share`, how much of the probability of the loan's actual outcomes it accounts for.
-    Leaves out lump sums.
+    Leaves out lump sums and late fees and interest.
     """
     inputs, outcomes = loan_tensors(loan), outcome_tensors(loan)
+    outcomes = {k: v for k, v in outcomes.items() if k not in ('paid_late_fee', 'interest_paid')}
     args = {k: v for k, v in inputs.items() if k not in ('term', 'issue_month')}
     fixed = _same_every_month(probs, 1, int(inputs['num_timesteps']))
     log_path, total, last, final = last_payment_paths(*fixed, **args, last_pymnt_month=outcomes['last_pymnt_month'])

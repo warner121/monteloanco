@@ -44,24 +44,28 @@ class Portfolio:
       * hidden_states_history  -- latent delinquency-state sequence
       * payments_history       -- payment received at each period (deterministic
                                   conditional on states and contract terms)
-      * the four outcomes observed for real loans: get_total_pre_chargeoff(),
-        get_last_payment(), get_last_payment_month() and get_status()
+      * the six outcomes observed for real loans: get_total_pre_chargeoff(),
+        get_last_payment(), get_last_payment_month(), get_status(),
+        get_paid_late_fee() and get_interest_paid()
     """
 
     def __init__(self, loan_amnt, installments, int_rate,
-                 num_timesteps=60, term=None, issue_month=None, device='cuda:0', scaling_factor=1_000_000, start=None, lump_sums=None):
+                 num_timesteps=60, term=None, issue_month=None, device='cuda:0', scaling_factor=1_000_000, start=None, lump_sums=None, fee_chance=None):
         """Loans start up to date and owing `loan_amnt`, or part-way through from `start` (see `model`).
 
         `lump_sums` is the month (of this simulation) in which each loan pays a lump sum on top
-        of its installment, if up to date then, and the share of its balance paid.
+        of its installment, if up to date then, and the share of its balance paid. `fee_chance` is the
+        chance that a payment includes a late fee, by the state before it, as a function of the calendar month (see `ArrearsSignsNet`). None means no fees.
         """
-        self.lump_sums = lump_sums
+        self.lump_sums, self.fee_chance = lump_sums, fee_chance
         self.clear_below = torch.full((len(loan_amnt),), 0.5, device=device)
         self.batch_size = len(loan_amnt)
         self.loan_amnt = loan_amnt / scaling_factor
         self.installments = installments / scaling_factor
         self.int_rate = int_rate
         self.term, self.issue_month = term, issue_month  # not needed for payments
+        # calendar month before the first simulated, for late fees
+        self.month_before = (torch.zeros(len(loan_amnt), dtype=torch.long, device=device) if issue_month is None else issue_month) + (0 if start is None else start['months'])
         self.device = device
         self.scaling_factor = scaling_factor
 
@@ -159,6 +163,21 @@ class Portfolio:
         paid = self._apply_timestep_mask(torch.stack(self.payments_history[1:])) > 0
         months = torch.arange(1, self.max_timesteps + 1, device=self.device).unsqueeze(1)
         return (paid * months).max(0)[0]
+
+    def get_paid_late_fee(self):
+        """Whether any payment within the observed window T_i included a late fee, drawn at random."""
+        paid = self._apply_timestep_mask(torch.stack(self.payments_history[1:])) > 0
+        if self.fee_chance is None:
+            return torch.zeros(self.batch_size, dtype=torch.bool, device=self.device)
+        no_fee = torch.ones(self.batch_size, device=self.device)
+        for t, states in enumerate(self.hidden_states_history[:-1]):
+            chance = self.fee_chance(self.month_before + t + 1).detach().gather(1, states.unsqueeze(1)).squeeze(1)
+            no_fee = no_fee * torch.where(paid[t], 1 - chance, 1.)
+        return torch.rand(self.batch_size, device=self.device) >= no_fee
+
+    def get_interest_paid(self):
+        """Interest paid within the observed window T_i."""
+        return self._apply_timestep_mask(torch.stack(self.interest_paid_history[1:])).sum(0)
 
     def get_unpaid_principal(self):
         """Principal still owed at the end of the observed window T_i."""
