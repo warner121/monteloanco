@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import pyro
 import pytest
+import torch
 
 from monteloanco.data import load_sample, split_by_issue_date
 from monteloanco.simulation import (
@@ -17,6 +18,8 @@ from monteloanco.simulation import (
 from monteloanco.training import load_params, save_params, train
 
 ROOT = Path(__file__).parents[1]
+
+torch.set_num_threads(2)  # training rounds differently with other numbers, enough to tip checks near their limits
 
 # Checks the current model is known to fail on the fast run. These are targets: they
 # are strict, so once the model passes one the suite fails until it is removed here.

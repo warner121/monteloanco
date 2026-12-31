@@ -6,8 +6,8 @@ import seaborn as sns
 
 from .data import FIRST_YEAR
 from .scoring import up_to_date_chances
-from .simulation import reconstruct
-from .training import trained_networks
+from .simulation import project, reconstruct
+from .training import load_params, trained_networks
 
 
 def interpolate_payments(loan):
@@ -49,19 +49,6 @@ def plot_histories(portfolio, names, loan=None):
     plt.show()
 
 
-def plot_history_means(portfolio, names, loan):
-    """Mean of all simulations with its 95% confidence band, next to the actual payments of `loan`."""
-    histories = portfolio.get_histories()
-    fig, axes = plt.subplots(1, len(names) + 1, figsize=(15, 3))
-    for ax, name in zip(axes, names):
-        long = pd.DataFrame(histories[name].cpu().numpy()).reset_index().melt(id_vars='index')
-        sns.lineplot(long, x='index', y='value', errorbar=('ci', 95), ax=ax)
-        ax.set_title(name.replace('_', ' ').title())
-    _plot_actual(axes[-1], loan)
-    plt.tight_layout()
-    plt.show()
-
-
 def plot_payments(loans, n_sims=50, device='cpu'):
     """Reconstructed states and payments for each loan, next to the interpolated actual payments."""
     fig, axes = plt.subplots(len(loans), 3, figsize=(15, 2 * len(loans)), squeeze=False)
@@ -75,6 +62,53 @@ def plot_payments(loans, n_sims=50, device='cpu'):
         axs[2].set_title(f'Actual Payments {i+1}')
         for ax in axs:
             ax.set_ylim(0)
+    plt.tight_layout()
+    plt.show()
+
+
+def plot_past_and_future(loans, past_weights='arrears_params.pt', future_weights='forecast_params.pt', n_sims=1_000, n_lines=8):
+    """
+    A row per open loan, either side of the snapshot: histories that fit its known outcomes, then
+    projections to maturity. Left, total paid so far, with 50% and 90% ranges and a few single
+    simulations. Right, the share of simulations in each status. Recoveries are left out.
+
+    The two sides use different weights: only the arrears model sees past arrears that were
+    caught up, and it projects too few charge-offs. `future_weights` stay loaded.
+    """
+    groups = [('Up to date', [1], '#257de0'), ('Late', [2, 3, 4, 5], '#f47230'), ('Paid off', [0], '#00b894'), ('Charged off', [6], '#f2a600')]
+    rows = [loans.iloc[[i]] for i in range(len(loans))]
+    load_params(past_weights)
+    pasts = [reconstruct(row, n_sims).get_histories() for row in rows]
+    load_params(future_weights)
+    futures = [project(row, n_sims).get_histories() for row in rows]
+    fig, axes = plt.subplots(len(loans), 2, figsize=(14, 3.6 * len(loans)), squeeze=False)
+    for (ax, status_ax), row, past, future in zip(axes, rows, pasts, futures):
+        loan = row.iloc[0]
+        now, paid = int(loan.n_report_d), loan.total_pre_chargeoff
+        before = np.vstack([np.zeros(n_sims), past['payments'].cpu().numpy().cumsum(0)])
+        after = paid + np.vstack([np.zeros(n_sims), future['payments'].cpu().numpy().cumsum(0)])
+        for months, totals, color in ((np.arange(now + 1), before, '#666666'), (now + np.arange(len(after)), after, '#257de0')):
+            for low, high, alpha in ((0.05, 0.95, 0.15), (0.25, 0.75, 0.25)):
+                ax.fill_between(months, *np.quantile(totals, [low, high], axis=1), color=color, alpha=alpha, linewidth=0)
+            ax.plot(months, totals[:, :n_lines], color=color, linewidth=0.7, alpha=0.5)
+            ax.plot(months, np.median(totals, axis=1), color=color, linewidth=2)
+        ax.plot(now, paid, 'o', color='#191919', markersize=8, markeredgecolor='white', markeredgewidth=2, zorder=5)
+        ax.annotate('known total paid', (now, paid), xytext=(8, -14), textcoords='offset points', color='#191919')
+        ax.set(title=f'{loan.loan_status}, grade {loan.sub_grade}: total paid, $', ylim=(0, 1.15 * max(before.max(), after.max())))
+        ax.yaxis.set_major_formatter('{x:,.0f}')
+        states = np.vstack([np.ones((1, n_sims)), past['hidden_states'].cpu().numpy(), future['hidden_states'].cpu().numpy()])
+        shares = [np.isin(states, members).mean(1) for _, members, _ in groups]
+        status_ax.stackplot(np.arange(len(states)), shares, labels=[name for name, _, _ in groups], colors=[color for _, _, color in groups],
+                            edgecolor='white', linewidth=1)
+        status_ax.set(title='Share of simulations in each status', ylim=(0, 1))
+        status_ax.yaxis.set_major_formatter('{x:.0%}')
+        status_ax.legend(loc='upper left', bbox_to_anchor=(1, 1), frameon=False)
+        for each in (ax, status_ax):
+            each.axvline(now, color='#191919', linewidth=1, linestyle='--')
+            each.set(xlabel='months since issue', xlim=(0, len(states) - 1))
+            each.spines[['top', 'right']].set_visible(False)
+        ax.text(now - 0.5, 0.97, 'past, inferred', transform=ax.get_xaxis_transform(), ha='right', va='top', color='#666666')
+        ax.text(now + 0.5, 0.97, 'future, projected', transform=ax.get_xaxis_transform(), va='top', color='#666666')
     plt.tight_layout()
     plt.show()
 
