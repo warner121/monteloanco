@@ -7,7 +7,7 @@ import seaborn as sns
 from .data import FIRST_YEAR
 from .scoring import up_to_date_chances
 from .simulation import project, reconstruct
-from .training import load_params, trained_networks
+from .training import trained_networks
 
 
 def interpolate_payments(loan):
@@ -66,20 +66,15 @@ def plot_payments(loans, n_sims=50, device='cpu'):
     plt.show()
 
 
-def plot_past_and_future(loans, past_weights='arrears_params.pt', future_weights='forecast_params.pt', n_sims=1_000, n_lines=8):
+def plot_past_and_future(loans, n_sims=1_000, n_lines=8):
     """
     A row per open loan, either side of the snapshot: histories that fit its known outcomes, then
     projections to maturity. Left, total paid so far, with 50% and 90% ranges and a few single
     simulations. Right, the share of simulations in each status. Recoveries are left out.
-
-    The two sides use different weights: only the arrears model sees past arrears that were
-    caught up, and it projects too few charge-offs. `future_weights` stay loaded.
     """
     groups = [('Up to date', [1], '#257de0'), ('Late', [2, 3, 4, 5], '#f47230'), ('Paid off', [0], '#00b894'), ('Charged off', [6], '#f2a600')]
     rows = [loans.iloc[[i]] for i in range(len(loans))]
-    load_params(past_weights)
     pasts = [reconstruct(row, n_sims).get_histories() for row in rows]
-    load_params(future_weights)
     futures = [project(row, n_sims).get_histories() for row in rows]
     fig, axes = plt.subplots(len(loans), 2, figsize=(14, 3.6 * len(loans)), squeeze=False)
     for (ax, status_ax), row, past, future in zip(axes, rows, pasts, futures):

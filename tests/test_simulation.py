@@ -9,7 +9,7 @@ import torch
 
 from monteloanco import Template
 from monteloanco.data import loan_tensors, observed_outcomes, origination_tensor, outcome_tensors, split_by_issue_date
-from monteloanco.likelihood import interest_days, last_payment_paths, monthly_fee_chance, outcome_log_prob, tracked_distributions
+from monteloanco.likelihood import interest_days, last_payment_paths, monthly_fee_chance, outcome_log_prob, split_by_arrears, status_log_probs, tracked_distributions
 from monteloanco.model import model, observation_std, scaled
 from monteloanco.portfolio import CHARGED_OFF, N_STATES, STATE_STATUS, STATUSES, Portfolio
 from monteloanco.recoveries import expected_recoveries, fit_recoveries
@@ -43,10 +43,10 @@ def test_status_shares(predicted):
     assert error.abs().max() < 0.03, f'error by status: {error.round(3).to_dict()}'
 
 
-def test_late_fees(arrears):
+def test_late_fees(predicted):
     """The share of loans that have paid a late fee, which shows arrears since caught up, to within 25%."""
-    actual = observed_outcomes(arrears.loans).paid_late_fee.mean()
-    simulated = arrears.outcomes['paid_late_fee'].mean()
+    actual = observed_outcomes(predicted.loans).paid_late_fee.mean()
+    simulated = predicted.outcomes['paid_late_fee'].mean()
     print(f'\npaid a late fee: simulated {simulated:.4f}, actual {actual:.4f}')
     assert simulated == pytest.approx(actual, rel=0.25)
 
@@ -95,7 +95,7 @@ def test_projection_from_part_way(trained, all_loans):
     month 12, as the real loans' status at month 12 is not known. No holdout loan is old
     enough, so these were trained on, but the model has nothing specific to any one loan.
     """
-    loans = all_loans[(all_loans.issue_d >= '2015-01-01') & (all_loans.term_numeric == 36) & (all_loans.n_report_d == 36)]
+    loans = all_loans[(all_loans.issue_d >= '2015-01-01') & (all_loans.term_numeric == 36) & (all_loans.n_report_d >= 36)]
     age, n_sims = 12, 10
     inputs = loan_tensors(loans, n_sims=n_sims)
     rate, growth = inputs['int_rate'] / 1200, (1 + inputs['int_rate'] / 1200) ** age
@@ -190,13 +190,13 @@ def test_reconstruction_ends_as_known(reconstructed):
     assert reconstructed.comparison.ratio.total_pre_chargeoff == pytest.approx(1, abs=0.01)
 
 
-def test_reconstruction_shows_past_arrears(arrears):
+def test_reconstruction_shows_past_arrears(trained, past):
     """
     Loans that are up to date but show signs of past arrears should be given them: every loan that
     paid a late fee, and few that paid exactly the interest due on time.
     """
-    kept = ((arrears.loans.loan_status == 'Current') & (arrears.loans.n_report_d >= 6)).values
-    loans, ever = arrears.loans[kept].reset_index(drop=True), arrears.past.ever_behind[kept].reset_index(drop=True)
+    kept = ((trained.loans.loan_status == 'Current') & (trained.loans.n_report_d >= 6)).values
+    loans, ever = trained.loans[kept].reset_index(drop=True), past.ever_behind[kept].reset_index(drop=True)
     inputs, outcomes = loan_tensors(loans), outcome_tensors(loans)
     days, _ = interest_days(outcomes['interest_paid'], *(inputs[name] for name in ('loan_amnt', 'installments', 'int_rate')),
                             outcomes['last_pymnt_month'].clamp(min=1))
@@ -288,57 +288,67 @@ def test_likelihood_matches_simulation():
     assert (path * last).sum().item() == pytest.approx(portfolio.get_last_payment().mean().item() * dollars, rel=0.02)
 
 
-def test_likelihood_of_arrears_signs_matches_simulation():
+@pytest.mark.parametrize('months_silent', [0, 2])
+def test_likelihood_of_arrears_signs_matches_simulation(months_silent):
     """
     For loans up to date at the end, the likelihood of having paid a late fee, and of each amount of interest,
-    should match simulated loans. These show arrears that the other outcomes cannot.
+    should match simulated loans. These show arrears that the other outcomes cannot. The same goes for loans up to date
+    at their last payment that then went silent. Loans that have been behind are made likelier to be so again.
     """
     torch.manual_seed(0)
-    term, n_sims, step = 24, 200_000, 1.
+    term, n_sims, step = 24, 1_000_000, 1.
     loan = pd.DataFrame({'loan_amnt': [12000], 'int_rate': [14.], 'installment': [410.13], 'n_report_d': [term], 'term_numeric': [36]})
     probs = Template.DEMO_PROBS.clone()
     probs[1] = torch.tensor([0., 0.93, 0.07, 0., 0., 0., 0.])  # often late, and often catches up
     probs[2] = torch.tensor([0., 0.5, 0.3, 0.2, 0., 0., 0.])
     probs[3] = torch.tensor([0., 0.3, 0., 0.3, 0.4, 0., 0.])
-    signs = ArrearsSignsNet()
+    signs, recovered = ArrearsSignsNet(), torch.tensor([0., 0., 1.2, 0., 0., 0., 0.])
     issue_month = torch.tensor([85])  # so that fees become more common part-way
     portfolio = Portfolio(**dict(loan_tensors(loan, n_sims=n_sims), issue_month=issue_month.expand(n_sims)), device='cpu', fee_chance=signs.fee_chance)
+    been_behind = torch.zeros(n_sims, dtype=torch.bool)
     for _ in range(term):
-        portfolio.step(torch.distributions.Categorical(probs[portfolio.current_hidden_states]).sample())
-    up_to_date = portfolio.current_hidden_states == 1
+        states = portfolio.current_hidden_states
+        been_behind |= states >= 2
+        logits = Template.probs_to_logits(probs)[states] + ((states == 1) & been_behind).unsqueeze(1) * recovered
+        portfolio.step(torch.distributions.Categorical(logits=logits).sample())
+    last = term - months_silent
+    history = torch.stack(portfolio.hidden_states_history)
+    up_to_date = (portfolio.get_last_payment_month() == last) & (history[last] == 1)
     terms = {name: torch.tensor([float(loan[column][0])]) for name, column in (('loan_amnt', 'loan_amnt'), ('installments', 'installment'), ('int_rate', 'int_rate'))}
     with torch.no_grad():
-        days, _ = interest_days(portfolio.get_interest_paid() * portfolio.scaling_factor, **terms, last_pymnt_month=torch.tensor([term]))
-        was_behind = (torch.stack(portfolio.hidden_states_history)[:-1] >= 2).any(0)
+        days, _ = interest_days(portfolio.get_interest_paid() * portfolio.scaling_factor, **terms, last_pymnt_month=torch.tensor([last]))
+        was_behind = (history[:last] >= 2).any(0)
         days = days + torch.where(was_behind, *(signs.interest_noise(behind, signs.UP_TO_DATE).sample((n_sims,)) for behind in (True, False)))
         fine = 40  # the peaks are narrow, so average the density within each bin
         grid = torch.arange(-12., 30., step / fine) + step / fine / 2
         one_day = 12000 * 0.14 / 360
-        on_time = 24 * 410.13 - (12000 - (12000 * (1 + 0.14 / 12) ** 24 - 410.13 * ((1 + 0.14 / 12) ** 24 - 1) / (0.14 / 12)))
-        n, logits, month = len(grid), Template.probs_to_logits(probs), torch.full((len(grid),), term)
+        on_time = last * 410.13 - (12000 - (12000 * (1 + 0.14 / 12) ** last - 410.13 * ((1 + 0.14 / 12) ** last - 1) / (0.14 / 12)))
+        n, logits, month = len(grid), Template.probs_to_logits(probs), torch.full((len(grid),), last)
         logits, offsets = logits.expand(n, N_STATES, N_STATES), torch.zeros(n, term + 1, N_STATES)
         fee = portfolio.get_paid_late_fee()
         for paid_fee in (False, True):
             tracked = tracked_distributions(torch.softmax(logits, -1), torch.softmax(logits[:, 1:2] + offsets, -1), month,
-                                            monthly_fee_chance(signs, issue_month.expand(n), term))
-            log_path, *_ = last_payment_paths(
-                logits, offsets, *(terms[name].expand(n) for name in ('loan_amnt', 'installments', 'int_rate')), month, month, signs,
-                torch.full((n,), paid_fee), on_time + grid * one_day, tracked)
-            exact = log_path[:, :, 1].exp().sum(1).view(-1, fine).mean(1) * step
+                                            monthly_fee_chance(signs, issue_month.expand(n), term),
+                                            recovered_probs=torch.softmax(logits[:, 1:2] + offsets + recovered, -1))
+            exact = sum(last_payment_paths(
+                logits, part_offsets, *(terms[name].expand(n) for name in ('loan_amnt', 'installments', 'int_rate')), torch.full((n,), term), month, signs,
+                torch.full((n,), paid_fee), on_time + grid * one_day, part)[0][:, :, 1].exp().sum(1)
+                for part_offsets, part in split_by_arrears(offsets, recovered.expand(n, -1), tracked)).view(-1, fine).mean(1) * step
             simulated = torch.histc(days[up_to_date & (fee == paid_fee)], n // fine, -12., 30.) / n_sims
             print(f'\nfee {paid_fee}: total exact {exact.sum():.4f}, simulated {simulated.sum():.4f}; largest gap {(exact - simulated).abs().max():.4f}')
             assert exact.sum().item() == pytest.approx(simulated.sum().item(), rel=0.03)
+            if months_silent:  # too few simulated loans to compare day by day
+                continue
             # interest for each month behind is approximate, by up to 10%, against 1-2 days of noise in real loans
             assert (exact - simulated).abs().max() < 0.1 * simulated.max()
             assert ((exact - simulated) * grid.view(-1, fine).mean(1)).sum().abs() / simulated.sum() < 0.5
 
 
-@pytest.mark.parametrize('learn_arrears', [False, True])
-def test_likelihood_recognises_lump_sums(sample, learn_arrears):
-    """Loans simulated with a known chance of a lump sum should fit that chance better than others, with or without late fees and interest."""
+def test_likelihood_recognises_lump_sums(sample):
+    """Loans simulated with a known chance of a lump sum should fit that chance better than others."""
     torch.manual_seed(0)
     pyro.set_rng_seed(0)
-    nets = build_networks(0, 3, learn_arrears=learn_arrears)
+    nets = build_networks(0, 3)
     for parameter in nets['decoder'].parameters():
         parameter.data.zero_()
     loans, x = loan_tensors(sample, n_sims=3), origination_tensor(sample, (), n_sims=3)
@@ -364,5 +374,5 @@ def test_likelihood_recognises_lump_sums(sample, learn_arrears):
         for logit_rate in (-5., -4., -3.):
             nets['lump_sums'].logit_rate.fill_(logit_rate)
             fit[logit_rate] = outcome_log_prob(
-                logits, age_offsets, nets['lump_sums'], nets.get('arrears_signs'), **scaled(loans, outcomes)).mean().item()
+                logits, age_offsets, nets['lump_sums'], nets['arrears_signs'], torch.zeros(len(noise), N_STATES), **scaled(loans, outcomes)).mean().item()
     assert max(fit, key=fit.get) == -4., fit

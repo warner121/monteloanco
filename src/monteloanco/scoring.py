@@ -57,7 +57,9 @@ def default_probability(loans, known_outcomes=False, months=12, device='cpu'):
     """Probability that each loan is charged off within `months` of being issued, in average times."""
     logits, age_offsets = _logits(loans, known_outcomes, device, months)
     current = current_log_probs(logits, age_offsets).exp()
-    return state_distributions(torch.softmax(logits, -1), current, months)[:, -1, CHARGED_OFF]
+    recovered_offsets = trained_networks()['recovered'](loan_embeddings(loans, known_outcomes, device))
+    recovered = current_log_probs(logits, age_offsets + recovered_offsets.unsqueeze(1)).exp()
+    return state_distributions(torch.softmax(logits, -1), current, months, recovered)[:, -1, CHARGED_OFF]
 
 
 def risk_fifths(score):

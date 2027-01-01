@@ -171,6 +171,7 @@ cython_debug/
 .pypirc
 
 # Custom
+logs/
 *.zip
 *.csv.gz
 *.jsonl.gz

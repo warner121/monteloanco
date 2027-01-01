@@ -1,14 +1,20 @@
-"""Fitting the model, and saving and loading what it learned."""
+"""
+Fitting the model, and saving and loading what it learned.
+
+`python -m monteloanco.training NAME` trains one set of weights, so several can run at once. NAME is
+scoring, forecast, or the number of an ensemble model. Weights already saved are skipped.
+"""
 import pickle
+import sys
 from pathlib import Path
 
 import pyro
 import torch
 from tqdm.auto import tqdm
 
-from .data import DEFAULT_FEATURES, FORECAST_FEATURES, N_QUARTERS, loan_tensors, origination_tensor, outcome_tensors
+from .data import DEFAULT_FEATURES, FORECAST_FEATURES, N_QUARTERS, load_loans, loan_tensors, origination_tensor, outcome_tensors, split_by_issue_date
 from .model import OutcomeEncoderNet, ScorecardNet, guide, model, quarters_issued
-from .transitions import AgeEffectNet, ArrearsSignsNet, CalendarNet, EmbeddingDecoderNet, LumpSumNet, VintageNet
+from .transitions import AgeEffectNet, ArrearsSignsNet, CalendarNet, EmbeddingDecoderNet, LumpSumNet, RecoveredNet, VintageNet
 
 # Names of the FEATURES the parameters in the pyro param store were trained on
 _trained = {'features': None}
@@ -25,30 +31,27 @@ MAX_EVIDENCE = 100_000
 # Settings of each model in the forecast ensemble. Most differ only in the loans they see and their
 # random start. The rest vary settings that are a matter of judgement: MAX_EVIDENCE matters most.
 ENSEMBLE = [{'seed': seed} for seed in range(1, 9)] + [
-    {'seed': 11, 'embedding_size': 2}, {'seed': 12, 'embedding_size': 6},
+    {'seed': 11, 'embedding_size': 3}, {'seed': 12, 'embedding_size': 12},
     {'seed': 13, 'max_evidence': 30_000}, {'seed': 14, 'max_evidence': 300_000}]
 ENSEMBLE_FOLDER = 'forecast_ensemble'
 
-ARREARS_KEY = 'arrears_signs$$$logit_fee_chances'  # only in weights trained with `learn_arrears`
 
-
-def build_networks(n_features, embedding_size, device='cpu', n_vintages=N_QUARTERS, learn_arrears=False):
-    networks = {
+def build_networks(n_features, embedding_size, device='cpu', n_vintages=N_QUARTERS):
+    return {
         'decoder': EmbeddingDecoderNet(embedding_size).to(device),
         'scorecard': ScorecardNet(n_features, embedding_size).to(device),
         'age_effect': AgeEffectNet(embedding_size).to(device),
         'lump_sums': LumpSumNet().to(device),
         'calendar': CalendarNet(N_QUARTERS).to(device),
         'vintages': VintageNet(n_vintages).to(device),
-        'encoder': OutcomeEncoderNet(n_features, embedding_size, learn_arrears=learn_arrears).to(device),
+        'encoder': OutcomeEncoderNet(n_features, embedding_size).to(device),
+        'arrears_signs': ArrearsSignsNet().to(device),
+        'recovered': RecoveredNet(embedding_size).to(device),
     }
-    if learn_arrears:
-        networks['arrears_signs'] = ArrearsSignsNet().to(device)
-    return networks
 
 
-def train(loans, num_iterations, features=DEFAULT_FEATURES, lr=0.03, batch_size=5_000, embedding_size=3,
-          device='cpu', seed=None, progress=True, max_evidence=MAX_EVIDENCE, learn_arrears=False):
+def train(loans, num_iterations, features=DEFAULT_FEATURES, lr=0.03, batch_size=5_000, embedding_size=6,
+          device='cpu', seed=None, progress=True, max_evidence=MAX_EVIDENCE):
     """
     Fit the model with SVI on random batches of loans, replacing anything in the pyro
     param store. The learning rate falls to FINAL_LR of `lr` by the end. Returns the loss per
@@ -56,10 +59,6 @@ def train(loans, num_iterations, features=DEFAULT_FEATURES, lr=0.03, batch_size=
 
     `features` names the origination data the scorecard sees, from data.FEATURES. With
     none, the model learns only the portfolio's average.
-
-    `learn_arrears` also learns from late fees and interest, to find past arrears that were caught
-    up. Use it for that only: a loan's few embedding numbers then have more to explain, and charge-offs come out
-    lower (10.4% against 11.3% on matured loans projected from month 12, when 11.9% were). It is also several times slower.
     """
     if seed is not None:
         pyro.set_rng_seed(seed)
@@ -67,8 +66,7 @@ def train(loans, num_iterations, features=DEFAULT_FEATURES, lr=0.03, batch_size=
     _trained['features'] = tuple(features)
 
     inputs, outcomes = loan_tensors(loans, device), outcome_tensors(loans, device)
-    networks = build_networks(len(features), embedding_size, device, n_vintages=quarters_issued(inputs),
-                              learn_arrears=learn_arrears)
+    networks = build_networks(len(features), embedding_size, device, n_vintages=quarters_issued(inputs))
     optim = pyro.optim.ClippedAdam({'lr': lr, 'lrd': FINAL_LR ** (1 / num_iterations)})
     svi = pyro.infer.SVI(model=model, guide=guide, optim=optim, loss=pyro.infer.Trace_ELBO())
     x = origination_tensor(loans, features, device)
@@ -87,17 +85,18 @@ def train(loans, num_iterations, features=DEFAULT_FEATURES, lr=0.03, batch_size=
     return losses
 
 
-def train_ensemble(loans, folder=ENSEMBLE_FOLDER, num_iterations=2_000, **kwargs):
+def train_ensemble(loans, folder=ENSEMBLE_FOLDER, num_iterations=2_000, only=None, **kwargs):
     """
     Train a forecast model for each entry in ENSEMBLE and save them in `folder`, skipping any already
     there. Each sees as many loans as given, drawn at random with replacement, from its own random
     start. How much they disagree shows how far a forecast depends on the loans that happened to
     be seen, on chance in training, and on settings that are a matter of judgement.
+    `only` trains a single one, by its number from 1.
     """
     Path(folder).mkdir(exist_ok=True)
     for number, settings in enumerate(ENSEMBLE, start=1):
         path = Path(folder) / f'{number:02}.pt'
-        if not path.exists():
+        if only in (None, number) and not path.exists():
             resampled = loans.sample(len(loans), replace=True, random_state=settings['seed']).reset_index(drop=True)
             train(resampled, num_iterations, features=FORECAST_FEATURES, **settings, **kwargs)
             save_params(path)
@@ -123,8 +122,7 @@ def trained_networks():
     features, params = trained_features(), pyro.get_param_store()
     weight = params['decoder$$$linear.weight']
     with torch.random.fork_rng(devices=[]):  # initial weights are overwritten, so don't use up random numbers
-        networks = build_networks(len(features), weight.shape[1], weight.device, len(params['vintages$$$mean']),
-                                  learn_arrears=ARREARS_KEY in params)
+        networks = build_networks(len(features), weight.shape[1], weight.device, len(params['vintages$$$mean']))
     for name, net in networks.items():
         prefix = f'{name}$$$'
         net.load_state_dict({k.removeprefix(prefix): params[k].detach() for k in params if k.startswith(prefix)})
@@ -144,11 +142,26 @@ def load_params(path='param_store.pt', device='cpu'):
     try:
         saved = torch.load(path, map_location=torch.device(device), weights_only=True)
         features, params = saved['features'], saved['params']
-        params['vintages$$$mean']  # missing from older weights
-        if any(name.startswith('arrears_signs') for name in params) and params[ARREARS_KEY].dim() != 2:
-            raise KeyError(ARREARS_KEY)
+        params['recovered$$$linear.weight']  # missing from older weights
     except (KeyError, pickle.UnpicklingError) as error:
         raise ValueError(f'{path} is from an older version of the model: retrain with 04_train.ipynb') from error
     for name, value in params.items():
         pyro.param(name, value)
     _trained['features'] = tuple(features)
+
+
+if __name__ == '__main__':
+    name = sys.argv[1]
+    if name not in ('scoring', 'forecast', *map(str, range(1, len(ENSEMBLE) + 1))):
+        sys.exit(f'Unknown weights: {name}')
+    torch.set_num_threads(4)
+    if name.isdigit():
+        train_ensemble(load_loans(), only=int(name))
+    else:
+        path, features = {'scoring': ('param_store.pt', DEFAULT_FEATURES), 'forecast': ('forecast_params.pt', FORECAST_FEATURES)}[name]
+        if Path(path).exists():
+            sys.exit(f'{path} already exists: move it away to train it again')
+        loans = load_loans()
+        # the scoring weights are tested on later loans, so must never see them
+        train(split_by_issue_date(loans)[0] if name == 'scoring' else loans, 2_000, features=features, seed=0)
+        save_params(path)

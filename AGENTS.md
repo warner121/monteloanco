@@ -6,18 +6,79 @@
 - Judge every change on how well it finds past arrears, as well as on payments and charge-offs. Don't trade this away for speed: hours of training, or a GPU, are worth it.
 - Arrears found by the model are evidence of possible difficulty, not proof. It sees no income or spending after the loan is issued, and the data is from the US.
 
-**Now:** one Pyro model, trained separately for scoring, forecasting and finding past arrears. It simulates loans from term, amount and 12 credit file fields, and projects open loans to maturity (all six steps below). It is trained on all 1,765,426 loans issued before 2018, and checked on loans issued in 2018. `all_loans.jsonl.gz` holds every loan, and `load_sample` draws a fixed 100,000 from it for tests and notebooks.
+**Keep it simple.** The aim is one fully interpretable model, down to a distribution of payment sequences for every loan, not another scorecard. The structure is everything: add inputs that don't leak the outcome, and outcomes, as needed, but don't add a model for each oddity in the data. Extend or replace what is there, and drop changes that don't earn their place.
+
+**Now:** one Pyro model for scoring, forecasting and finding past arrears. It simulates loans from term, amount and the credit file, learns from six outcomes, and projects open loans to maturity. `all_loans.jsonl.gz` holds every loan, and `load_sample` draws a fixed 100,000 from it for tests and notebooks.
 
 **No waiting for loans to mature:** there is no good/bad cut-off anywhere. Each loan is trained on and checked against wherever it had got to at the March 2019 snapshot, over exactly the months it was observed (3 or more). `HOLDOUT_START` sets the split and can move freely.
 
+## Where we are (1 January 2027): start here
+The structure is settled and the code is on branch `predict-arrears`. **The final weights are still to be trained.** Older weights don't load, and **figures below marked "older weights" came from the previous version**, which had separate models for arrears and everything else.
+
+What changed:
+- **One model.** The version that learned from four outcomes, and the separate arrears models, are gone. All weights now learn from all six.
+- **Loans are followed for up to 12 months past their term** instead of stopping at it. Before, loans that stopped paying near the end looked charged off within a month or two.
+- **A loan paid off in the calendar month after its term counts as finishing on time.** 23.5% of 36-month loans that ran to term did, having paid exactly what was scheduled, and only 8% of them ever paid a late fee. Without this rule they looked behind.
+- **An eighth state:** up to date, but has been behind. It changes only the chance of falling behind again, to about twice the odds.
+- **6 numbers per loan**, not 3, and **11 more credit file fields**, making 27 inputs, or 28 with sub-grade.
+
+Short trainings (loans issued before 2018) compared with actual. The unused 2018 loans were left out:
+| | Without eighth state | With it (adopted) | Actual |
+|---|---|---|---|
+| Matured 36-month loans since 2015: charged off | 14.9% | 14.9% | 15.1% |
+| The same, of those that paid after month 12 | 12.1% | 12.1% | 12.0% |
+| The same, paid a late fee | 4.6% | 4.5% | 4.5% |
+| The same, total payments, simulated / actual | 1.002 | 1.003 | |
+| 2018 loans: charged off | 1.94% | 1.95% | 1.90% |
+| 2018 loans: paid a late fee | 1.03% | 1.06% | 1.39% |
+| 2018 loans: total payments, simulated / actual | 1.022 | 1.024 | |
+| 2018 loans: last payment, simulated / actual | 1.076 | 1.080 | |
+| 2018 loans: AUC, charged off | 0.686 | 0.684 | |
+| 2018 loans: AUC, arrears since caught up, from the application | 0.623 | 0.623 | |
+| Late fee hidden, AUC: up-to-date 2018 loans | 0.881 | 0.882 | |
+| The same, paid-off 2018 loans | 0.691 | 0.707 | |
+
+So learning from fees and interest no longer lowers charge-offs, which was the only reason for separate models. The one clear loss is on paid-off loans with a hidden fee: 0.71 against 0.80 with the older arrears model. The eighth state's case is modest.
+
+**Tried and dropped, so don't repeat without a new idea:**
+- **Early charge-off** (late loans charged off directly), twice. With a chance that varied by age, the model used it to stop young loans recovering. Narrowed, it added almost nothing once the two clock rules were in.
+- **An eighth state that also changed payoffs.** It became a route to paying off, and marked 59% of paid-off loans as having been behind, against 19%.
+- **12 numbers per loan:** hardly better than 6, which ranks a little better than 3. None changed the totals.
+
+### Setting up on another machine
+1. `git fetch && git checkout predict-arrears`, then `uv sync`.
+2. Get `all_loans.jsonl.gz` (235 MB, not in git): either copy it, or put the Kaggle CSV at `../lendingclub/accepted_2007_to_2018Q4.csv.gz` and run `01_data.ipynb`. Rebuilding from the CSV gives identical data. The two clock rules are applied when the file is made, so an older copy won't do: the right one is 234,838,422 bytes, if made on the same pandas version.
+3. `uv run pytest` (see Commands).
+
+### Next steps
+1. **Train the final weights.** Each process trains one set, using 4 threads and about 5.5 GB of memory. On a 10-core Mac, two at a time took about an hour and a half to two hours, so run as many at once as cores and memory allow. Keep the machine awake (`caffeinate -i` on a Mac). Saved weights are skipped, so an interrupted run can be restarted.
+   ```
+   mkdir -p logs
+   for name in scoring forecast; do uv run python -m monteloanco.training $name 2> logs/$name.log & done; wait
+   # the ensemble, two at a time: raise -P to run more
+   seq 1 12 | xargs -P 2 -I{} sh -c 'uv run python -m monteloanco.training {} 2> logs/{}.log'
+   ```
+   `train` accepts a GPU (`device='cuda:0'`), but the six-outcome likelihood has not been tried on one. Six models instead of 12 would halve the time. That was suggested, not decided, and needs `ENSEMBLE` shortened, as `ensemble_paths` expects every one.
+2. **Check them.** Run `uv run pytest -m slow -s` on `param_store.pt`, and repeat the table above. It used `predict` on 30,000 matured loans with 15 simulations each, and on 40,000 loans issued in 2018. For hidden fees, set `total_rec_late_fee` to 0, run `past_arrears` with 100 histories, and see how well it picks out the 2018 loans that paid a fee from 4,000 of the same status that didn't.
+3. **Rerun notebooks 03 to 07.** Notebook 04 and the arrears cells of 07 have no outputs yet. The outputs of 05, 06 and the rest of 07, and the numbers in their text, are from the older weights. Running 04 after step 1 would train both single sets again, so skip those two cells and load the files.
+4. **Update this file:** replace every figure marked "older weights", and look again at Known problems.
+5. **Confirm once on unused 2018 loans** (see Fresh loans). Use them only for the finished model.
+6. Open a pull request into `main`.
+
+**Later, if still wanted:** the remaining usable application fields (a little more ranking, same structure), late fees on 2018 loans, which are about a quarter too low, and hardship plans, left out for now on purpose.
+
 ## Design
+**States:** paid off, up to date, one to four months behind, charged off, and an eighth, up to date but has been behind. The eighth is stored as state 1 plus whether the loan was ever behind, as payments depend only on the first (`RecoveredNet`). So the matrix is 7x7 with a second up-to-date row.
+
+**Outcomes:** total paid, last payment amount and month, status, whether a late fee was ever paid, and interest paid.
+
 One model covers reconstructing history, scoring applications and projecting the portfolio:
 ```
-z       ~ Normal(f(origination data), 1)    # 3 numbers per loan. f is the scorecard, a small network
+z       ~ Normal(f(origination data), 1)    # 6 numbers per loan. f is the scorecard, a small network
 matrix  = hand-set matrix + decoder(z)      # decoder shared by all loans
 age effect = average curve + shift(z)    # high-risk loans fall into arrears sooner
 shared by all loans: lump sums, good and bad times by calendar quarter, and by quarter of issue
-outcomes ~ likelihood(matrix, shared effects)    # sums over paths, samples none. Arrears model: also late fees and interest
+outcomes ~ likelihood(matrix, shared effects)    # six outcomes. Sums over paths, samples none
 guide:  q(z | origination data, outcomes)   # one network shared by all loans
 ```
 
@@ -31,19 +92,17 @@ The age effect changes an up-to-date loan's chances of paying off and of falling
 
 **Sets of weights:** `param_store.pt` is trained on loans issued before `HOLDOUT_START`, and is the only one that may be tested on later loans. `forecast_params.pt` is trained on every loan, for projecting existing loans. They also use different inputs: `DEFAULT_FEATURES` leaves out sub-grade, as another lender would not have it, and `FORECAST_FEATURES` adds it, as a lender knows the grades of its own book. Each file records its inputs.
 
-**Arrears model:** `arrears_params.pt` is trained with `learn_arrears=True` on every loan, and `past_arrears` uses it to give each loan's chance of ever having been behind. `arrears_test_params.pt` is the same trained on loans issued before `HOLDOUT_START`, for testing only. They learn from two more outcomes, which show arrears that a loan has since caught up:
+**Past arrears:** `past_arrears` gives each loan's chance of ever having been behind. Two of the six outcomes show arrears that a loan has since caught up:
 - **Late fees**, as paid or not. The chance that a payment includes one depends on how many installments behind the loan is, and on the period: fees became far more common in January 2015 and again in July 2017. Among similar charged-off loans the share that had paid one went from about 15% to 40%, then 80%. Single chances are poorly pinned down, so don't quote them.
 - **Interest received**, in days of interest on the amount lent. Four in five up-to-date loans paid exactly on schedule, to the day, and 0.2% of those had paid a late fee, against 9% of the rest. Each month behind adds about a day for each installment missed. Other causes of extra interest are held equally likely whether or not a loan was behind. When they could differ, 11% of loans with no fee were marked as ever behind instead of 6%.
 
-**Why it is separate:** both signals pull charge-offs down. On matured loans projected from month 12, 12 models gave 11.1-11.5% without them and 10.2-10.8% with them, against 11.9% actual, so forecasts came out too optimistic. Without `learn_arrears` the likelihood is the same as before they were added, and several times faster.
-
-**Forecast ensemble:** `forecast_ensemble/` holds 12 models, listed in `ENSEMBLE` in `training.py`, and portfolio forecasts pool their simulations with `simulate_ensemble`. All use `FORECAST_FEATURES`, each on its own resample of every loan. The last 4 also vary the embedding size and `MAX_EVIDENCE`. `forecast_params.pt` is a single model, for looking at loans one at a time.
+**Forecast ensemble:** `forecast_ensemble/` holds 12 models, listed in `ENSEMBLE` in `training.py`, and portfolio forecasts pool their simulations with `simulate_ensemble`. All use `FORECAST_FEATURES`, each on its own resample of every loan. The last 4 also vary the embedding size (3 and 12) and `MAX_EVIDENCE`. `forecast_params.pt` is a single model, for looking at loans one at a time.
 
 | Question | Use |
 |---|---|
 | How will a new application perform? | `predict`: the model alone |
 | What did a past loan's history look like? | `reconstruct`: the guide, then paths sampled to end in the known outcomes |
-| Did a loan ever fall behind? | `load_params('arrears_params.pt')`, then `past_arrears` |
+| Did a loan ever fall behind? | `past_arrears` |
 | How will an existing loan continue? | `project`: the guide, then simulate on from its known status and balance |
 | What would a recession do to existing loans? | `project(loans, recession=(1.4, 6))`: arrears at 1.4 times normal for 6 quarters |
 | What will be collected after charge-off? | `fit_recoveries`, then `simulate_recoveries` on projected outcomes |
@@ -59,7 +118,7 @@ Each should beat the last on the temporal holdout.
 3. **Sub-grade and loan terms (done).** Sub-grade is now only in `FORECAST_FEATURES` (see Without sub-grade). Interest rate still drives payments, but is left out of both: it nearly repeats sub-grade, and Lending Club changed the rate it charged each sub-grade, so using both understated high-risk losses.
 4. **Project existing loans to maturity (done).** The snapshot has no later outcomes, so check projections against older loans that have already reached the same age. Don't test by projecting from a reconstructed earlier status, as that already contains the outcome.
 5. **Simulate new loans to maturity (done)** from their inputs alone.
-6. **Credit file (done).** 12 fields known at origination, `CREDIT_FILE` in `data.py`. They rank loans better but barely change portfolio totals. All 76 usable fields would add only 0.005 to the AUC. State, zip code and job title are left out on purpose, as they can stand in for race. Length of credit history partly stands in for age, so check fairness before using this to approve real loans.
+6. **Credit file (done).** 23 fields known at origination, `CREDIT_FILE` in `data.py`. They rank loans better but barely change portfolio totals. All 76 usable fields would add only 0.005 to the AUC. State, zip code and job title are left out on purpose, as they can stand in for race. Length of credit history partly stands in for age, so check fairness before using this to approve real loans.
 
 `train(features=...)` chooses the inputs, for example to add a lender's own grade.
 
@@ -73,23 +132,23 @@ Each should beat the last on the temporal holdout.
 - Notebooks only import, comment and chart. Logic belongs in `src/monteloanco/`.
 
 ## Layout
-- `transitions.py`: the 7 states' hand-set matrix, the decoder from embeddings to matrix offsets, the three effects shared by all loans, and `ArrearsSignsNet`, what late fees and interest say about past arrears.
+- `transitions.py`: the 7 states' hand-set matrix, the decoder from embeddings to matrix offsets, `RecoveredNet` (the eighth state), the three effects shared by all loans, and `ArrearsSignsNet`, what late fees and interest say about past arrears.
 - `portfolio.py`: turns state transitions into payments, interest and balances. `payment_made` holds the payment rules, shared with the likelihood.
-- `likelihood.py`: exact probability of a loan's outcomes given its matrix, summed over every possible path, so training samples no states. For the arrears model it also tracks whether a fee was paid and the months behind so far. `sample_known_path` samples from those same paths.
+- `likelihood.py`: exact probability of a loan's outcomes given its matrix, summed over every possible path, so training samples no states. It also tracks whether a fee was paid and the months behind so far. `sample_known_path` samples from those same paths.
 - `model.py`: the Pyro model and guide, with the full generative story in comments.
 - `simulation.py`: `predict`, `reconstruct`, `past_arrears`, `project`, `to_maturity`, `profit_by_rate`, `simulate_prior` (untrained baseline), `simulate_matrix` (one fixed matrix), and comparison with actuals.
 - `recoveries.py`: one curve for money collected after charge-off, fitted to past charge-offs. Separate from the Pyro model, so changing it needs no retraining.
 - `explain.py`: one loan at a time, every way it could have reached its outcomes, and the likelihood checked against simulation.
 - `data.py`, `training.py`, `scoring.py`, `plots.py`: everything else the notebooks use.
-- Notebooks tell the story in order: `01_data`, `02_loan_as_matrix`, `03_learning_from_outcomes` (the likelihood, on one real loan), `04_train`, `05_validate` (2018 loans), `06_score_applications` (ranking and pricing), `07_forecast_portfolio`. `01` overwrites the data files and `04` both single sets of weights, but not the ensemble or arrears models.
+- Notebooks tell the story in order: `01_data`, `02_loan_as_matrix`, `03_learning_from_outcomes` (the likelihood, on one real loan), `04_train`, `05_validate` (2018 loans), `06_score_applications` (ranking and pricing), `07_forecast_portfolio`. `01` overwrites the data file and `04` both single sets of weights, but not the ensemble.
 - Data and weights are not in git. `01` needs the Kaggle CSV in `../lendingclub/`; everything else needs `all_loans.jsonl.gz`. The "100,000 sample" is drawn from it by `load_sample`, always the same loans. `param_store.pt` holds the scorecard, decoder, shared effects and guide network, and the names of the features they use, and works on any loans in any order.
 
 ## Commands
 - `uv run jupyter lab`
-- `uv run pytest`: trains on 20,000 loans issued before 2018 and checks 5,000 issued since, then does the same for an arrears model. About 5 minutes alongside other work.
-- Training on every loan issued before 2018 takes 2,000 steps, about 7 minutes on CPU, and `04_train` does it twice, for `param_store.pt` and `forecast_params.pt`, then 12 times for the ensemble (about an hour and a half, skipping models already in the folder; four at a time in separate processes took about 11 minutes per batch). The learning rate must end very low (`FINAL_LR`), or training stops short of the best fit and charge-offs come out lower. At 600 steps, runs from different random starts disagree by several points. No GPU is needed: steps use random batches of 5,000 loans, so more loans hardly change this.
-- Each arrears model takes about 45 minutes, two at a time.
-- `uv run pytest -m slow -s`: checks `param_store.pt` and `arrears_test_params.pt` on every holdout loan, about 45 seconds. Never train either on loans issued since `HOLDOUT_START`. Failures are reported as they are, since they depend on those weights.
+- `uv run pytest`: trains on 20,000 loans issued before 2018 and checks 5,000 issued since. About 6 minutes.
+- `uv run python -m monteloanco.training scoring` (or `forecast`, or 1 to 12 for an ensemble model): trains one set of weights in 2,000 steps, in about an hour and a half to two hours on 4 threads. See Next steps to run several at once. `04_train` does the same one at a time.
+- The learning rate must end very low (`FINAL_LR`), or training stops short of the best fit and charge-offs come out lower. At 600 steps, runs from different random starts disagree by several points. Steps use random batches of 5,000 loans, so more loans hardly change the time.
+- `uv run pytest -m slow -s`: checks `param_store.pt` on every holdout loan. Never train it on loans issued since `HOLDOUT_START`. Failures are reported as they are, since they depend on those weights.
 
 Checks the fast run is known to fail are listed in `KNOWN_FAILURES` in `tests/conftest.py`. They are strict: when a change makes one pass, remove it from the list. Don't loosen tolerances to make a check pass.
 
@@ -101,7 +160,7 @@ These matter for young loans. Getting them wrong hardly shows on mature ones.
 - Arrears jump in the first quarter of 2019 in every version trained. Most likely this is because late loans that may recover can only be seen then. The jump is also part of `snapshot_effect`, and grows with loan age: with one size for all ages it hid how much worse 2018 loans were. Carried forward, it added 3-4 points to projected charge-offs.
 - About 0.13% of loans have a rate that doesn't match their installment, mostly after a modification. A few are impossible under the payment rules, so `UNEXPLAINED` allows 1 loan in 1,000 to follow other rules.
 
-## Baseline (28 December 2026, 21,864 sample loans issued in 2018, 3 to 14 months old)
+## Baseline (older weights, 28 December 2026, 21,864 sample loans issued in 2018, 3 to 14 months old)
 | | Untrained matrix | `predict` | Target | `reconstruct` |
 |---|---|---|---|---|
 | Total payments, simulated / actual | 1.15 | 1.021 | within 5% | 0.997 |
@@ -116,9 +175,9 @@ These matter for young loans. Getting them wrong hardly shows on mature ones.
 | Late (actual 2.2%) | 2.8% | 2.2% | within 3 points | 2.2% |
 | Charged off (actual 1.8%) | 2.0% | 1.7% | within 3 points | 1.8% |
 
-`predict` fails 3 of the slow checks: error per loan for total payments (4.5% below untrained, not 5%) and for the last payment month (3.2%), and last payment coverage (narrowly). The arrears model fails one, late fees on 2018 loans. For a single loan it is only modestly more accurate than a sensible fixed matrix.
+`predict` fails 3 of the slow checks: error per loan for total payments (4.5% below untrained, not 5%) and for the last payment month (3.2%), and last payment coverage (narrowly). For a single loan it is only modestly more accurate than a sensible fixed matrix.
 
-**Past arrears** (31 December 2026), with `arrears_test_params.pt`, which has not seen 2018 loans:
+**Past arrears** (older weights, 31 December 2026), with the former separate arrears model, trained only on loans issued before 2018:
 | | |
 |---|---|
 | Late fee hidden, how well the rest picks out who paid one (AUC): up-to-date 2018 loans | 0.89 (0.68 without interest) |
@@ -127,9 +186,9 @@ These matter for young loans. Getting them wrong hardly shows on mature ones.
 | Up-to-date 2018 loans that paid exactly on schedule, marked as ever behind | 0.2% |
 | Paid-off loans with no late fee, marked as ever behind: had a hardship plan / similar loans without | 29% / 7% |
 
-Hardship plans (10,917 loans, from 2017, all interest-only for 3 months) are in the Kaggle CSV, not in `all_loans.jsonl.gz`, and the model never sees them. With `arrears_params.pt`, 60% of loans that ended well have under a 5% chance of ever having been behind (76% of up-to-date loans with no fee, 49% of paid-off ones), and 4% have over 50%, half of which had paid a fee. Use 100 or more histories per loan for shares like these: 10 gave 65%.
+Hardship plans (10,917 loans, from 2017, all interest-only for 3 months) are in the Kaggle CSV, not in `all_loans.jsonl.gz`, and the model never sees them. With the arrears model trained on every loan, 60% of loans that ended well have under a 5% chance of ever having been behind (76% of up-to-date loans with no fee, 49% of paid-off ones), and 4% have over 50%, half of which had paid a fee. Use 100 or more histories per loan for shares like these: 10 gave 65%.
 
-**Without sub-grade:** taking it out of `predict` made it transferable, at a cost. On the same loans, with sub-grade:
+**Without sub-grade** (older weights): taking it out of `predict` made it transferable, at a cost. On the same loans, with sub-grade:
 | | With | Without |
 |---|---|---|
 | Total payments, simulated / actual | 1.006 | 1.021 |
@@ -141,11 +200,11 @@ Hardship plans (10,917 loans, from 2017, all interest-only for 3 months) are in 
 
 The closer charge-off total is partly errors cancelling out between grades. On the same measure sub-grade alone scores 0.703 and FICO alone 0.542. In the forecast to maturity, leaving out sub-grade moved lifetime profit on the 100,000 sample from $105.9m to $100.4m and open loans charged off from 16.6% to 17.7%, with overlapping ranges.
 
-**Fresh loans:** those 21,864 guided several design choices. With sub-grade as an input, on 50,000 other 2018 loans, not used to build the model, two random starts gave 0.999 and 0.997 for total payments, and 0.969 and 0.970 for last payments. Without it, on another 50,000, two trainings gave 1.019 and 1.020 for total payments, 1.047 and 1.049 for last payments, 1.65% and 1.60% charged off against 1.82%, and an AUC of 0.665 and 0.667 (sub-grade alone 0.692, FICO alone 0.544). Eight sets of 50,000 have now been drawn, so about 73,000 loans issued in 2018 remain unused. Draw from them to confirm future changes.
+**Fresh loans:** those 21,864 guided several design choices. With sub-grade as an input, on 50,000 other 2018 loans, not used to build the model, two random starts gave 0.999 and 0.997 for total payments, and 0.969 and 0.970 for last payments. Without it, on another 50,000, two trainings gave 1.019 and 1.020 for total payments, 1.047 and 1.049 for last payments, 1.65% and 1.60% charged off against 1.82%, and an AUC of 0.665 and 0.667 (sub-grade alone 0.692, FICO alone 0.544). Eight sets of 50,000 have now been drawn, so about 73,000 loans issued in 2018 remain unused. Draw from them to confirm finished changes, not to choose between designs. To find them: take loans in `all_loans.jsonl.gz`, in file order, issued since `HOLDOUT_START` and not in `load_sample()`. For r = 0 to 7 in turn, drop `pool.sample(50_000, random_state=r)`. The 73,378 left are unused.
 
-**Projection**, checked on 13,209 matured 36-month loans issued since 2015 and projected from month 12: later payments 21.8 installments against 21.8 actual, and charge-offs 11.1% against 11.9%. These loans were trained on.
+**Projection** (older weights), checked on 13,209 matured 36-month loans issued since 2015 and projected from month 12: later payments 21.8 installments against 21.8 actual, and charge-offs 11.1% against 11.9%. These loans were trained on. This test starts every loan as up to date and never behind, which makes charge-offs look about a point too low. Simulating from issue with the new structure, 94% of loans still paying at month 12 were in that state and 11% of them were later charged off, 4% had been behind (22%) and 2% were behind (47%). Together that gave 11.8%, against 12.3% actual. The test should start from that mix.
 
-**Forecast to maturity**, with the ensemble, before recoveries, with 90% ranges from 240 futures on 8,000 open loans, scaled up:
+**Forecast to maturity** (older weights), with the ensemble, before recoveries, with 90% ranges from 240 futures on 8,000 open loans, scaled up:
 | | All 2.26 million loans |
 |---|---|
 | Lent | $34.0bn |
@@ -156,7 +215,7 @@ The closer charge-off total is partly errors cancelling out between grades. On t
 
 `forecast_params.pt` alone gave $2.36bn ($2.07bn to $2.59bn), but how much wider the ensemble's range is depends on the draw: a quarter here, and under a tenth in `07_forecast_portfolio` on the 100,000 sample. Standard deviations are steadier: $0.16bn from the economy and chance and $0.11bn from the model, $0.19bn combined, or $6.5m, $5.8m and $8.7m on the sample. So the spread is a quarter to a third wider than a typical single model's.
 
-**How far models disagree**, on the 100,000 sample, lifetime profit before recoveries from 200 futures each:
+**How far models disagree** (older weights), on the 100,000 sample, lifetime profit before recoveries from 200 futures each:
 | | Expected | Width of 90% range |
 |---|---|---|
 | 8 models, differing in resample and random start | $102m to $113m | $13m to $29m |
@@ -166,7 +225,7 @@ The closer charge-off total is partly errors cancelling out between grades. On t
 
 So the range from any single training is partly luck. `MAX_EVIDENCE` is the setting that matters most, and giving its two extremes 2 of the 12 places is a judgement. Each was trained once.
 
-**Recoveries**, after fees, on all 2.26 million loans:
+**Recoveries** (older weights for projected charge-offs), after fees, on all 2.26 million loans:
 | | |
 |---|---|
 | Collected by the snapshot | $0.27bn |
@@ -175,7 +234,7 @@ So the range from any single training is partly luck. `MAX_EVIDENCE` is the sett
 
 About 10% of unpaid principal is collected in the end, nearly all within a year and a half of the last payment, whatever the grade or term. Fitted to loans issued before 2016 or 2017, the curve predicts 13-15% too much for later loans, which is within the 20% spread between periods that the range allows for. The range assumes a period's level applies to everything still to come. All other profit figures here leave recoveries out.
 
-**Recession**, on all 2.26 million loans, starting straight after the snapshot and lasting six quarters:
+**Recession** (older weights), on all 2.26 million loans, starting straight after the snapshot and lasting six quarters:
 | Arrears, times normal | Lifetime profit | Open loans that end up charged off |
 |---|---|---|
 | 1 (forecast above) | $2.38bn ($2.00bn to $2.64bn) | 16% |
@@ -187,7 +246,7 @@ The 1.4 is 374 charge-offs in those quarters against 265 expected from 36-month 
 
 Check the forecast as well as the fit after any change: 2018 loans stop at the snapshot, so they cannot show errors in what happens after it.
 
-**Ranking**, by predicted default probability, of which matured 36-month loans issued from 2015 to March 2016 lose money. All include sub-grade except the last:
+**Ranking** (older weights), by predicted default probability, of which matured 36-month loans issued from 2015 to March 2016 lose money. All include sub-grade except the last:
 | | AUC | AUC within a sub-grade |
 |---|---|---|
 | Sub-grade alone | 0.677 | 0.50 |
@@ -200,16 +259,16 @@ A gradient boosted model with all 76 fields reached 0.702, so there is little le
 Coverage includes the observation noise the model assumes (`OBSERVATION_STD`, $600 for a 36-month loan). Tightening it to $150 or $300 made predictions slightly worse.
 
 ## Known problems
-- **`predict` is too optimistic for a bad vintage.** With sub-grade as an input, 2018 charge-offs were predicted at 1.3-1.5% against 1.7-1.8%, mostly because 2018 loans really were worse, which cannot be known from earlier loans. Without sub-grade the total is closer (1.7%), but too high for A grades and far too low for E to G. `forecast_params.pt` learns the vintage, but still gives 1.47% of 2018 loans silent for 5+ months against 1.57%, and matured loans are 11.1% against 11.9%, so the forecast may still be slightly optimistic. About a fifth of the original 2018 gap was loans charged off within 4 months of their last payment, which the model hardly allows. Letting late loans be charged off directly, at one learned chance per state, was tried and dropped: 2018 charge-offs rose to 1.9%, but with over 4 times too many 2-3 months after the last payment, and a worse fit to 2018 loans. Fast charge-offs become more common with age (11% within 4 months for loans that stop after 1 payment, 52% after 25), so another attempt needs a chance that rises with age. That pattern also argues against early fraud write-offs, and the data has no fraud flag.
+Found with the older weights unless noted, so check each again once the final weights are trained.
+- **`predict` is too optimistic for a bad vintage.** With sub-grade as an input, 2018 charge-offs were predicted at 1.3-1.5% against 1.7-1.8%, mostly because 2018 loans really were worse, which cannot be known from earlier loans. Without sub-grade the total is closer (1.7%), but too high for A grades and far too low for E to G. `forecast_params.pt` learns the vintage, but still gives 1.47% of 2018 loans silent for 5+ months against 1.57%, and matured loans are 11.1% against 11.9%, so the forecast may still be slightly optimistic.
 - **The forecast's ranges don't include a recession.** There are few loans from 2008-09, so the model learns hardly any rise in arrears then, although charge-offs ran at about 1.4 times normal. Use `recession` to test one. `MAX_EVIDENCE` limits how far such sparse quarters can move, because without it their noise made the swings 3-5 times too large.
 - **Ranges cover only the model choices that were varied.** All 12 models share the same structure, so an error in that would not show.
 - **Large one-off payments are too rare:** 1.1% of open 2018 loans last paid over 1.5 installments, against 0.4% simulated.
 - **Outcomes say little about one loan.** With one snapshot per loan, letting loans differ without origination data improved the held-out log likelihood by only 0.0016 per loan. So a projection depends mostly on a loan's inputs, status, balance and age.
 - Recoveries are assumed unchanged in a recession, when they would probably fall.
-- **The arrears model probably suspects too many loans.** Among up-to-date loans with 1 to 3 days of extra interest it expected 7-9% to have paid a late fee, when 3-5% had. Loans can pay extra interest for other reasons.
-- **It expects too few late fees on 2018 loans:** 1.1% against 1.5%, just outside the 25% allowed. Before the chance differed by period it was 0.9%.
-- **Late loans hardly ever recover in the scoring and forecast weights.** They project 96-97% of loans up to 30 days late to be charged off. From how many loans were at each stage of lateness, about 58% is right, and the arrears model gives about 60%. Only 1.3% of open loans are that late.
-- **Late fees and interest lower charge-offs, and why is not known.** It isn't chance, or the change in fees over time. Giving borrowers a chance of having stopped for good at the first missed payment made no difference, and 6 embedding numbers instead of 3 hardly any.
+- **It probably suspects past arrears in too many loans.** Among up-to-date loans with 1 to 3 days of extra interest it expected 7-9% to have paid a late fee, when 3-5% had. Loans can pay extra interest for other reasons.
+- **It expects too few late fees on 2018 loans** (new structure): about 1.1% against 1.4%, close to the 25% allowed.
+- **Late loans hardly ever recovered in the older scoring and forecast weights.** They projected 96-97% of loans up to 30 days late to be charged off. From how many loans were at each stage of lateness, about 58% is right, and the arrears model gave about 60%, so the new weights may fix this. Only 1.3% of open loans are that late.
 - The likelihood leaves out lump sums by loans that were late at their last payment.
 
 ## Checks to add

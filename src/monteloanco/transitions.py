@@ -116,6 +116,29 @@ class AgeEffectNet(nn.Module):
         return offsets
 
 
+class RecoveredNet(nn.Module):
+    """
+    The matrix row for an eighth state: up to date, but has been behind. It is the up-to-date row with its own
+    chance of falling into arrears, so a loan that caught up can be likelier to
+    slip again than one that never struggled. When it could also change payoffs, it was used as a route to paying off,
+    and marked most paid-off loans as having been behind. Once behind, a loan never returns to the plain up-to-date row.
+
+    The state is kept as state 1 and whether the loan was ever behind, as payments depend only on the first.
+    """
+
+    def __init__(self, embedding_size: int):
+        super().__init__()
+        self.linear = nn.Linear(embedding_size, 1)  # starts as the up-to-date row
+        nn.init.zeros_(self.linear.weight)
+        nn.init.zeros_(self.linear.bias)
+
+    def forward(self, embeddings):
+        """Offsets to add to the up-to-date row: (n_loans, 7)."""
+        offsets = torch.zeros(len(embeddings), N_STATES, device=embeddings.device)
+        offsets[:, 2] = self.linear(embeddings)[:, 0]
+        return offsets
+
+
 class LumpSumNet(nn.Module):
     """
     Lump sums paid ahead of schedule: the monthly chance of one, and the distribution of the

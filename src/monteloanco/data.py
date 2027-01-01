@@ -13,6 +13,8 @@ LOAN_COLUMNS = [
     # credit file at the time of application
     'annual_inc', 'dti', 'emp_years', 'home_ownership', 'fico_range_low', 'credit_age', 'acc_open_past_24mths',
     'num_tl_op_past_12m', 'mort_acc', 'revol_bal', 'bc_util', 'total_bal_ex_mort',
+    'mths_since_last_delinq', 'mths_since_recent_inq', 'inq_last_6mths', 'num_rev_accts', 'percent_bc_gt_75',
+    'bc_open_to_buy', 'total_bc_limit', 'tot_hi_cred_lim', 'total_rev_hi_lim', 'revol_util', 'application_type',
 ]
 
 def sub_grade_number(loans):
@@ -26,6 +28,11 @@ def _scaled(name, centre, width, log=False, low=0., high=np.inf):
         values = loans[name].astype(float).clip(low, high)
         return (((np.log1p(values) if log else values) - centre) / width).fillna(0.)
     return feature
+
+
+def _recency(name, months):
+    """How recent an event was: 1 if this month, fading over about `months`, and 0 if there is none on file."""
+    return lambda loans: np.exp(-loans[name].astype(float) / months).fillna(0.)
 
 
 # What the scorecard may see, each known at origination and scaled to roughly unit size.
@@ -49,6 +56,17 @@ FEATURES = {
     'card_utilisation': _scaled('bc_util', 59, 28, high=150),
     'non_mortgage_debt': _scaled('total_bal_ex_mort', 10.5, 0.9, log=True),
     'no_account_detail': lambda loans: loans.acc_open_past_24mths.isna(),  # most loans before 2012
+    'recent_delinquency': _recency('mths_since_last_delinq', 24),
+    'recent_inquiry': _recency('mths_since_recent_inq', 6),
+    'inquiries_6m': _scaled('inq_last_6mths', 0.34, 0.45, log=True),
+    'revolving_accounts': _scaled('num_rev_accts', 2.55, 0.53, log=True),
+    'cards_nearly_full': _scaled('percent_bc_gt_75', 42, 36),
+    'card_credit_unused': _scaled('bc_open_to_buy', 8.3, 1.9, log=True),
+    'card_limits': _scaled('total_bc_limit', 9.6, 1.1, log=True, low=500),
+    'all_limits': _scaled('tot_hi_cred_lim', 11.6, 1., log=True, low=1_000),
+    'revolving_limits': _scaled('total_rev_hi_lim', 10.1, 0.9, log=True, low=500),
+    'revolving_utilisation': _scaled('revol_util', 50, 25, high=150),
+    'joint': lambda loans: loans.application_type == 'Joint App',
 }
 CREDIT_FILE = tuple(FEATURES)[list(FEATURES).index('income'):]
 
@@ -66,6 +84,7 @@ HOLDOUT_START = '2018-01-01'
 FIRST_YEAR = 2007  # issue months and calendar quarters are counted from January of this year
 N_QUARTERS = 49    # quarters to the snapshot, 2007 Q1 to 2019 Q1
 SNAPSHOT_MONTH = 3 * N_QUARTERS - 1  # March 2019
+MONTHS_PAST_TERM = 12  # how long loans still owing at the end of their term are followed
 
 
 # loan_status in the snapshot, as an index into portfolio.STATUSES
@@ -95,14 +114,17 @@ def prepare_snapshot(df):
     df.loc[df.issue_d == df.last_pymnt_d, 'last_pymnt_d'] = df.last_pymnt_d + pd.tseries.offsets.DateOffset(months=1)
     df['snapshot_d'] = df.last_pymnt_d.max()
 
-    # months observed: the full term, or up to the snapshot, whichever comes sooner
+    # months observed: up to the snapshot, or a year past the term if sooner. Stopping at the term, with the status from the
+    # snapshot, made loans that stopped paying just before it look charged off within a month or two.
     df['term_numeric'] = pd.to_numeric(df.term.str.replace('months', ''), errors='coerce')
     issue_month = df.issue_d.dt.to_period('M').astype('int64')
-    df['n_report_d'] = df.snapshot_d.dt.to_period('M').astype('int64') - issue_month
-    df.n_report_d = df[['term_numeric', 'n_report_d']].min(axis=1)
+    df['n_report_d'] = (df.snapshot_d.dt.to_period('M').astype('int64') - issue_month).clip(upper=df.term_numeric + MONTHS_PAST_TERM)
 
     # months from issue to the last payment, which can fall after the months observed
     df['last_pymnt_month'] = df.last_pymnt_d.dt.to_period('M').astype('int64') - issue_month
+    # A quarter of loans that run to term make their last payment in the calendar month after it, having paid exactly what
+    # was scheduled, and few ever paid a late fee. They weren't behind, so count as finishing on time
+    df.loc[(df.loan_status == 'Fully Paid') & (df.last_pymnt_month == df.term_numeric + 1), 'last_pymnt_month'] -= 1
 
     # Current loans that last paid the month before the snapshot have a payment still to post, not
     # a missed one, so what is known about them ends a month earlier

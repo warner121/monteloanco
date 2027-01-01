@@ -5,7 +5,7 @@ import torch.nn as nn
 
 from .data import SNAPSHOT_MONTH
 from .likelihood import interest_days, outcome_log_prob
-from .portfolio import MIN_LUMP_SHARE, STATUSES, Portfolio
+from .portfolio import CHARGED_OFF, MIN_LUMP_SHARE, STATUSES, Portfolio
 from .transitions import construct_transition_logits
 
 
@@ -37,6 +37,9 @@ from .transitions import construct_transition_logits
 #     process. It applies only to loans that are up to date, and
 #     changes their chances of paying off and of falling into arrears with loan age.
 #
+#     Loans that are up to date but have been behind are an eighth state, with their own
+#     chance of falling into arrears: an average offset learned for all loans, shifted by z_i.
+#
 # Level 4 -- lump sums, at most one per loan, paid only if up to date that month:
 #
 #   month_i  ~  Geometric(rate),   share of balance_i  ~  Beta, scaled to 2%-100%
@@ -50,7 +53,6 @@ from .transitions import construct_transition_logits
 #   status_i               ~   status of the final state, wrong 1% of the time
 #   total_pre_chargeoff_i  ~   Normal( total_i,  sigma_obs_i )
 #   last_pymnt_amnt_i      ~   Normal( last_i,   sigma_obs_i )
-#   (the last two only with `arrears_signs`, in weights trained with learn_arrears)
 #   paid_late_fee_i        ~   whether any payment made while behind included a late fee, with
 #                              a chance set by how far behind and by the period
 #   interest_paid_i        ~   interest implied by {h_{i,t}}, more for each month behind, plus
@@ -98,14 +100,12 @@ class OutcomeEncoderNet(nn.Module):
     embedding from the prior mean, and its spread.
     """
 
-    N_FEATURES = len(STATUSES) + 10
-    N_ARREARS_FEATURES = 4  # the last ones, on late fees and interest
+    N_FEATURES = len(STATUSES) + 14
 
-    def __init__(self, n_features: int, embedding_size: int, hidden_size: int = 64, learn_arrears: bool = True):
+    def __init__(self, n_features: int, embedding_size: int, hidden_size: int = 64):
         super().__init__()
-        self.n_outcome_features = self.N_FEATURES + self.N_ARREARS_FEATURES * learn_arrears
         self.net = nn.Sequential(
-            nn.Linear(self.n_outcome_features + n_features, hidden_size), nn.SiLU(),
+            nn.Linear(self.N_FEATURES + n_features, hidden_size), nn.SiLU(),
             nn.Linear(hidden_size, hidden_size), nn.SiLU(),
             nn.Linear(hidden_size, 2 * embedding_size),
         )
@@ -138,7 +138,7 @@ class OutcomeEncoderNet(nn.Module):
         ], 1)
 
     def forward(self, x, **loans_and_outcomes):
-        features = self.outcome_features(**loans_and_outcomes)[:, :self.n_outcome_features]
+        features = self.outcome_features(**loans_and_outcomes)
         shift, raw_std = self.net(torch.cat([x, features], 1)).chunk(2, dim=1)
         return shift, nn.functional.softplus(raw_std + 0.5) + 1e-3
 
@@ -180,7 +180,7 @@ def quarters_issued(loans):
     return int(loans['issue_month'].max()) // 3 + 1
 
 
-def model(loans, x, outcomes=None, *, decoder, scorecard, age_effect, lump_sums, calendar, vintages, arrears_signs=None, encoder=None, n_total=None,
+def model(loans, x, outcomes=None, *, decoder, scorecard, age_effect, lump_sums, calendar, vintages, arrears_signs, recovered, encoder=None, n_total=None,
           scaling_factor=1_000_000, start=None, n_sims=1, recession=None):
     """
     Generative model for a batch of loans, as set out above. `loans`, `x` and
@@ -192,11 +192,9 @@ def model(loans, x, outcomes=None, *, decoder, scorecard, age_effect, lump_sums,
 
     `start` simulates loans on from part-way through: a dict of tensors with each loan's
     `months` since issue, `states`, `balances` in dollars, and optionally whether it has
-    already `paid_lump`, a lump sum.
+    already `paid_lump`, a lump sum, and whether it has `been_behind`.
 
     `recession` adds one after the snapshot, as in `CalendarNet.sample_paths`.
-
-    Without `arrears_signs`, it ignores late fees and interest: see `train`.
 
     `n_total` is the number of loans the batch was drawn from, to scale the loss.
     """
@@ -205,8 +203,8 @@ def model(loans, x, outcomes=None, *, decoder, scorecard, age_effect, lump_sums,
     pyro.module('decoder', decoder)
     pyro.module('age_effect', age_effect)
     pyro.module('lump_sums', lump_sums)
-    if arrears_signs is not None:
-        pyro.module('arrears_signs', arrears_signs)
+    pyro.module('arrears_signs', arrears_signs)
+    pyro.module('recovered', recovered)
     months = torch.zeros_like(num_timesteps) if start is None else start['months']
     if outcomes is not None:
         pyro.module('calendar', calendar)
@@ -227,28 +225,33 @@ def model(loans, x, outcomes=None, *, decoder, scorecard, age_effect, lump_sums,
         age_offsets = monthly_offsets(
             age_effect, path, calendar.snapshot_effect, loans, int((months + num_timesteps).max()), embeddings, vintage_path)
 
+        recovered_offsets = recovered(embeddings)
+
         if outcomes is not None:
             pyro.factor('outcomes', outcome_log_prob(
-                logits, age_offsets, lump_sums, arrears_signs, **scaled(loans, outcomes, scaling_factor)))
+                logits, age_offsets, lump_sums, arrears_signs, recovered_offsets, **scaled(loans, outcomes, scaling_factor)))
             return None
 
         lump_month = 1 + pyro.sample('lump_month', dist.Geometric(logits=lump_sums.logit_rate))
         unit = pyro.sample('lump_share', lump_sum_share(lump_sums))
         portfolio = Portfolio(**loans, device=device, scaling_factor=scaling_factor, start=start,
                               lump_sums=(lump_month, MIN_LUMP_SHARE + (1 - MIN_LUMP_SHARE) * unit),
-                              fee_chance=arrears_signs.fee_chance if arrears_signs is not None else None)
+                              fee_chance=arrears_signs.fee_chance)
         loan = torch.arange(batch_size, device=device)
+        been_behind = torch.zeros(batch_size, dtype=torch.bool, device=device) if start is None or 'been_behind' not in start else start['been_behind']
         for t in range(1, portfolio.max_timesteps + 1):
             states = portfolio.current_hidden_states
             next_logits = logits[loan, states] + (states == 1).unsqueeze(1) * age_offsets[
                 loan, (months + t).clamp(max=age_offsets.shape[1] - 1)]
+            been_behind = been_behind | (states >= 2)
+            next_logits = next_logits + ((states == 1) & been_behind).unsqueeze(1) * recovered_offsets
             has_paid_lump = (portfolio.clear_below < 0.5) & (states == 1)
             next_logits[:, 0] = next_logits[:, 0] + has_paid_lump * lump_sums.payoff_boost
             portfolio.step(pyro.sample(f'h_{t}', dist.Categorical(logits=next_logits)))
     return portfolio
 
 
-def guide(loans, x, outcomes, *, encoder, scorecard, decoder=None, age_effect=None, lump_sums=None, arrears_signs=None, calendar=None, vintages=None, n_total=None, scaling_factor=1_000_000):
+def guide(loans, x, outcomes, *, encoder, scorecard, decoder=None, age_effect=None, lump_sums=None, arrears_signs=None, recovered=None, calendar=None, vintages=None, n_total=None, scaling_factor=1_000_000):
     """Approximate posterior of each loan's embedding given its data and outcomes. Returns a sample of it."""
     batch_size, device = len(loans['num_timesteps']), loans['num_timesteps'].device
     pyro.module('encoder', encoder)

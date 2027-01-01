@@ -18,7 +18,8 @@ Late fees and interest are what show arrears that were since caught up. A paymen
 behind may include a fee, with a chance set by how far behind. Interest runs on what is unpaid, so each month spent behind adds
 interest on every installment missed. So the distribution of states before the last payment is
 kept by whether a fee has been paid, and by months behind, counted once for each installment
-missed. Interest received then says how many there were.
+missed. Interest received then says how many there were. Any months behind also mean that a loan
+since caught up is in the eighth state, with its own row of the matrix.
 
 One approximation: interest on what is owed assumes any missed payments are the most
 recent ones, so extra interest from earlier, cured arrears is left out of the two amounts. It is
@@ -64,20 +65,22 @@ def current_log_probs(logits, age_offsets):
     return torch.log_softmax(logits[:, 1:2] + age_offsets, -1)
 
 
-def state_distributions(probs, current_probs, n_months):
+def state_distributions(probs, current_probs, n_months, recovered_probs=None):
     """
     P(state) at the end of months 0 to `n_months`, starting up to date: (n_loans, n_months + 1, 7).
-    `current_probs` replaces row 1 of `probs`, by month.
+    `current_probs` replaces row 1 of `probs`, by month, and `recovered_probs` does so for loans that have been
+    behind. Without it, they are the same.
     """
-    others = probs.clone()
-    others[:, 1] = 0.
-    state = torch.zeros(len(probs), 1, N_STATES, device=probs.device)
-    state[:, 0, 1] = 1.
-    states = [state]
-    # split by month once, as slicing inside the loop makes the backward pass several times slower
-    for current in current_probs.unsqueeze(2).unbind(1)[1:n_months + 1]:
-        states.append(states[-1] @ others + states[-1][:, :, 1:2] * current)
-    return torch.cat(states, 1)
+    recovered_probs = current_probs if recovered_probs is None else recovered_probs
+    plain = (torch.arange(N_STATES, device=probs.device) == 1).float()  # up to date
+    others = probs * (1 - plain).unsqueeze(1)
+    never, left = torch.ones_like(probs[:, 0, :1]), torch.zeros_like(probs[:, 0])  # never behind, and all other loans
+    states = [never * plain]
+    for current, recovered in zip(current_probs.unbind(1)[1:n_months + 1], recovered_probs.unbind(1)[1:n_months + 1]):
+        left = (left.unsqueeze(1) @ others).squeeze(1) + left[:, 1:2] * recovered + never * current * (1 - plain)
+        never = never * current[:, 1:2]
+        states.append(left + never * plain)
+    return torch.stack(states, 1)
 
 
 def fee_moves(device='cpu'):
@@ -99,11 +102,12 @@ def add_months_behind(states):
     return torch.cat([shifted[..., :width - 1], shifted[..., width - 1:].sum(-1, keepdim=True)], -1)
 
 
-def tracked_distributions(probs, current_probs, last_month, fee_chance, keep_all=False):
+def tracked_distributions(probs, current_probs, last_month, fee_chance, keep_all=False, recovered_probs=None):
     """
     P(open state), starting up to date, split by whether a late fee has been paid by then and by
     months behind so far. Each loan is followed to `last_month`, and the probabilities are 0 after it.
-    `fee_chance` is the chance of a fee in each month from 0, by state: (n_loans, n_months + 1, 7). Returns
+    `fee_chance` is the chance of a fee in each month from 0, by state: (n_loans, n_months + 1, 7). `recovered_probs`
+    replaces `current_probs` for loans that are up to date but have been behind. Returns
       - in the month before `last_month`: (n_loans, 2, MAX_MONTHS_BEHIND + 1, 5)
       - for being up to date, in every month from 0: (n_loans, n_months + 1, 2, MAX_MONTHS_BEHIND + 1)
       - with `keep_all`, for every state in every month, (n_loans, n_months + 1, 2, MAX_MONTHS_BEHIND + 1, 5), or None
@@ -122,7 +126,11 @@ def tracked_distributions(probs, current_probs, last_month, fee_chance, keep_all
     others = others[:, OPEN_STATES, OPEN_STATES].transpose(1, 2)
     fees = fee_chance[order][:, :, OPEN_STATES].unsqueeze(2).unbind(1)
     with_fee_before = torch.cat([torch.zeros_like(others), others], 1)  # once a fee has been paid, it stays so
-    currents = current_probs[order][:, :, OPEN_STATES].unsqueeze(2).unsqueeze(4).unbind(1)
+    def by_month(row_probs):
+        return row_probs[order][:, :, OPEN_STATES].unsqueeze(2).unsqueeze(4).unbind(1)
+
+    currents = by_month(current_probs)
+    recovered = currents if recovered_probs is None else by_month(recovered_probs)
 
     state = torch.zeros(n, 2, n_open, width, device=probs.device)
     state[:, 0, 0, 0] = 1.
@@ -134,7 +142,9 @@ def tracked_distributions(probs, current_probs, last_month, fee_chance, keep_all
             # one matrix over both fee and state, as a single multiplication is much faster
             first_fee = may_include_fee[:m] * fees[month][:m]
             moves = torch.cat([torch.cat([others[:m] - first_fee, first_fee], 1), with_fee_before[:m]], 2)
-            state = add_months_behind((moves @ state.flatten(1, 2)).unflatten(1, (2, n_open)) + currents[month][:m] * state[:, :, :1])
+            up_to_date_before = state[:, :, :1]
+            from_up_to_date = torch.cat([currents[month][:m] * up_to_date_before[..., :1], recovered[month][:m] * up_to_date_before[..., 1:]], -1)
+            state = add_months_behind((moves @ state.flatten(1, 2)).unflatten(1, (2, n_open)) + from_up_to_date)
         if month < n_months:  # the loans making their last payment next month
             before.append(state[still_open[month + 2]:still_open[month + 1]])
         up_to_date.append(torch.nn.functional.pad(state[:, :, 0], (0, 0, 0, 0, 0, n - len(state))))
@@ -147,12 +157,19 @@ def tracked_distributions(probs, current_probs, last_month, fee_chance, keep_all
             fee_chance[torch.arange(n, device=probs.device), last_month[original], OPEN_STATES])
 
 
+def scheduled_term(loan_amnt, installments, int_rate):
+    """The number of installments that repay the loan."""
+    rate = int_rate.float() / 1200
+    return (-torch.log1p(-(loan_amnt.float() / installments.float() * rate).clamp(max=0.99)) / torch.log1p(rate)).round()
+
+
 def interest_days(interest_paid, loan_amnt, installments, int_rate, last_pymnt_month):
     """
     How much more interest a loan has paid than one never behind would have by the same month, in days of interest
     on the amount lent, and how much each month behind adds, for each installment missed.
     """
-    rate, months = int_rate.float() / 1200, last_pymnt_month.float()
+    rate = int_rate.float() / 1200
+    months = torch.minimum(last_pymnt_month.float(), scheduled_term(loan_amnt, installments, int_rate))  # a loan never behind ends then
     growth = torch.expm1(months * torch.log1p(rate))
     balance = loan_amnt.float() * (1 + growth) - installments.float() * growth / rate
     on_time = installments.float() * months - (loan_amnt.float() - balance)
@@ -195,7 +212,8 @@ def last_payment_paths(logits, age_offsets, loan_amnt, installments, int_rate, n
     Every way each loan could have made its last payment in `last_pymnt_month`, by the
     states before (dim 1) and after (dim 2) it. A month of 0 means nothing was ever paid.
     Returns the log probability, total paid, last payment and final state, (n_loans, 7, 7).
-    Given `signs`, an ArrearsSignsNet, the probability includes the late fee and interest paid.
+    Given `signs`, an ArrearsSignsNet, the probability includes the late fee and interest paid. Training always
+    does. Only explain.py leaves them out, to show the sum for one loan and a fixed matrix.
     """
     n, device = len(logits), logits.device
     log_probs = torch.log_softmax(logits, -1)
@@ -240,14 +258,16 @@ def last_payment_paths(logits, age_offsets, loan_amnt, installments, int_rate, n
     log_roll = rolls.gather(1, rolled.reshape(n, N_STATES ** 2)).view(n, N_STATES, N_STATES) - rolls.view(n, 1, N_STATES)
     log_roll = log_roll + torch.where((new == 1) & (months_after > 0), first_roll, 0.)
     final = torch.where(settled, 0, rolled)
+    from_start = log_roll_from_start(rolls, num_timesteps).view(n, 1, 1) + first_roll
     log_roll = torch.where(settled, 0., log_roll)
 
-    possible = (old >= 1) & (old < CHARGED_OFF) & (new <= old) & (n_paid >= 0)
+    # a loan that has paid every installment is settled, so can't pay again
+    possible = (old >= 1) & (old < CHARGED_OFF) & (new <= old) & (n_paid >= 0) \
+        & (n_paid < scheduled_term(loan_amnt, installments, int_rate).clamp(min=1).view(n, 1, 1))
     log_path = log_before + log_move + log_roll
 
     # nothing ever paid: a single path, rolling from state 1 at month 0, kept in cell (1, 1)
     single = (old == 1) & (new == 1)
-    from_start = log_roll_from_start(rolls, num_timesteps).view(n, 1, 1) + first_roll
     log_path = torch.where(never_paid, from_start, log_path)
     possible = torch.where(never_paid, single, possible)
     if signs is not None:  # paying nothing means no fee, and says nothing about interest
@@ -270,7 +290,7 @@ def boost_payoffs(age_offsets, lump_sums):
 
 
 def lump_sum_paths(logits, age_offsets, lump_sums, loan_amnt, installments, int_rate, num_timesteps,
-                   total_pre_chargeoff, last_pymnt_amnt, last_pymnt_month, status, amount_std, tracked, signs=None, paid_late_fee=None, interest_paid=None):
+                   total_pre_chargeoff, last_pymnt_amnt, last_pymnt_month, status, amount_std, tracked, signs, paid_late_fee, interest_paid):
     """
     Log probability of each loan's outcomes together with a lump sum paid in each month s,
     and the share of the balance it must have been: both (n_loans, n_months, 4). Assumes the
@@ -306,8 +326,8 @@ def lump_sum_paths(logits, age_offsets, lump_sums, loan_amnt, installments, int_
     shares = torch.stack([share_if_settled, share_if_settled, share_if_open, share_if_last], 2)
 
     # chances of the states around and after the last payment
-    log_current = current_log_probs(logits, age_offsets)
     log_probs = torch.log_softmax(logits, -1)
+    log_current = current_log_probs(logits, age_offsets)
     log_boosted = current_log_probs(logits, boost_payoffs(age_offsets, lump_sums))
     stayed = log_boosted[:, :, 1].cumsum(1)
     # up to date in every month from s to m - 1. The chance of being so at month s comes in at the end
@@ -341,12 +361,6 @@ def lump_sum_paths(logits, age_offsets, lump_sums, loan_amnt, installments, int_
     log_share = lump_sums.share().log_prob(unit.clamp(1e-4, 1 - 1e-4)) - math.log(1 - MIN_LUMP_SHARE)
     log_when = torch.nn.functional.logsigmoid(lump_sums.logit_rate) \
         + (s - 1).unsqueeze(2) * torch.nn.functional.logsigmoid(-lump_sums.logit_rate)
-    if signs is None:
-        up_to_date = tracked[:, :, 1].clamp(min=1e-30).log()
-        log_up_to_date = up_to_date[:, 1:s.shape[1] + 1].unsqueeze(2).repeat(1, 1, 4)
-        log_up_to_date[:, :, 3] = up_to_date[loan, m - 1].unsqueeze(1)
-        return (log_joint + log_share + log_when + log_up_to_date).masked_fill(~possible, float('-inf')), shares
-
     # up to date by the lump sum, with the late fee and interest paid. Few cases are possible, so do only those
     i, j, case = possible.nonzero(as_tuple=True)
     by_months = lump_sum_before(tracked, signs, paid_late_fee, interest_paid, loan_amnt, installments, int_rate,
@@ -394,43 +408,50 @@ def monthly_fee_chance(signs, issue_month, n_months):
     return signs.fee_chance(issue_month.unsqueeze(1) + torch.arange(max(n_months, 1) + 1, device=issue_month.device))
 
 
-def joint_with_lump_sums(logits, age_offsets, lump_sums, signs=None, issue_month=None, term=None, keep_all=False,
-                         paid_late_fee=None, interest_paid=None, **loans_and_outcomes):
+def split_by_arrears(age_offsets, recovered, tracked):
+    """
+    `age_offsets` and `tracked_distributions` for loans never behind before their last payment, then for those that were.
+    After any arrears the row for up-to-date loans differs by `recovered`, so each has its own paths.
+    """
+    before, up_to_date, kept, last_fee = tracked
+    behind = torch.arange(MAX_MONTHS_BEHIND + 1, device=before.device) > 0
+    return [(offsets, (before * group.unsqueeze(1), up_to_date * group, kept, last_fee))
+            for offsets, group in ((age_offsets, ~behind), (age_offsets + recovered.unsqueeze(1), behind))]
+
+
+def joint_with_lump_sums(logits, age_offsets, lump_sums, signs, recovered, issue_month, term=None, keep_all=False, **loans_and_outcomes):
     """
     `outcome_log_joint` for paths without a lump sum, then `lump_sum_paths`, flattened and
-    joined to (n_loans, 49 + 4 * n_months). Also the final states, the lump sum shares and
-    `tracked_distributions`. Without `signs`, late fees and interest are ignored, and the last is `state_distributions`,
-    which is several times faster.
+    joined to (n_loans, 49 + 4 * n_months). The columns come twice: for loans never behind before their
+    last payment, then for those that were, whose up-to-date row differs by `recovered`, from RecoveredNet.
+    Also the final states, the lump sum shares and `tracked_distributions`.
     """
     month = loans_and_outcomes['last_pymnt_month']
-    probs, current_probs = torch.softmax(logits, -1), current_log_probs(logits, age_offsets).exp()
-    if signs is None:
-        tracked = state_distributions(probs, current_probs, max(int(month.max()), 1))
-        known = dict(loans_and_outcomes, tracked=tracked)
-    else:
-        tracked = tracked_distributions(probs, current_probs, month, monthly_fee_chance(signs, issue_month, int(month.max())), keep_all)
-        known = dict(loans_and_outcomes, tracked=tracked, signs=signs, paid_late_fee=paid_late_fee, interest_paid=interest_paid)
-    without, final = outcome_log_joint(logits, age_offsets, **known)
+    current_probs, recovered_probs = (current_log_probs(logits, offsets).exp() for offsets in (age_offsets, age_offsets + recovered.unsqueeze(1)))
+    tracked = tracked_distributions(torch.softmax(logits, -1), current_probs, month, monthly_fee_chance(signs, issue_month, int(month.max())),
+                                    keep_all, recovered_probs)
     log_none = month * torch.nn.functional.logsigmoid(-lump_sums.logit_rate)
-    with_lump, shares = lump_sum_paths(logits, age_offsets, lump_sums, **known)
-    return torch.cat([without.flatten(1) + log_none.unsqueeze(1), with_lump.flatten(1)], 1), final, shares, tracked
+    joint = []
+    for offsets, part in split_by_arrears(age_offsets, recovered, tracked):
+        without, final = outcome_log_joint(logits, offsets, signs=signs, tracked=part, **loans_and_outcomes)
+        with_lump, shares = lump_sum_paths(logits, offsets, lump_sums, signs=signs, tracked=part, **loans_and_outcomes)
+        joint.append(torch.cat([without.flatten(1) + log_none.unsqueeze(1), with_lump.flatten(1)], 1))
+    # loans that never paid have no last payment to have been behind before
+    joint[1] = joint[1].masked_fill((month == 0).unsqueeze(1), float('-inf'))
+    return torch.cat(joint, 1), final, shares, tracked
 
 
-def outcome_log_prob(logits, age_offsets, lump_sums, signs=None, **loans_and_outcomes):
-    """
-    Log probability of each loan's six outcomes given its transition logits, or of the first four
-    without `signs`: (n_loans,).
-    """
-    log_joint, *_ = joint_with_lump_sums(logits, age_offsets, lump_sums, signs, **loans_and_outcomes)
+def outcome_log_prob(logits, age_offsets, lump_sums, signs, recovered, **loans_and_outcomes):
+    """Log probability of each loan's six outcomes given its transition logits: (n_loans,)."""
+    log_joint, *_ = joint_with_lump_sums(logits, age_offsets, lump_sums, signs, recovered, **loans_and_outcomes)
     # an unexplained loan could have any month and status, and amounts anywhere up to the loan's size
     n_outcomes = (loans_and_outcomes['num_timesteps'] + 1) * len(STATUSES)
     log_unexplained = math.log(UNEXPLAINED) - n_outcomes.log() - 2 * loans_and_outcomes['loan_amnt'].float().log()
-    if signs is not None:  # a late fee or not, and interest anywhere in 1,000 days
-        log_unexplained = log_unexplained - math.log(2 * 1_000)
+    log_unexplained = log_unexplained - math.log(2 * 1_000)  # a late fee or not, and interest anywhere in 1,000 days
     return torch.cat([log_joint + math.log(1 - UNEXPLAINED), log_unexplained.unsqueeze(1)], 1).logsumexp(1)
 
 
-def sample_known_path(logits, age_offsets, lump_sums, signs, chunk=10_000, **loans_and_outcomes):
+def sample_known_path(logits, age_offsets, lump_sums, signs, recovered, chunk=10_000, **loans_and_outcomes):
     """
     Sample each loan's states in months 1 to T from every path that ends in its known
     outcomes, (T, n_loans), where T is the longest of `num_timesteps`. Also returns the month
@@ -438,7 +459,7 @@ def sample_known_path(logits, age_offsets, lump_sums, signs, chunk=10_000, **loa
     chunks of loans to limit memory.
     """
     n_months = int(loans_and_outcomes['num_timesteps'].max())
-    parts = [_sample_known_path(logits[i:i + chunk], age_offsets[i:i + chunk], lump_sums, signs, n_months,
+    parts = [_sample_known_path(logits[i:i + chunk], age_offsets[i:i + chunk], lump_sums, signs, recovered[i:i + chunk], n_months,
                                 **{k: v[i:i + chunk] for k, v in loans_and_outcomes.items()})
              for i in range(0, len(logits), chunk)]
     paths, months, shares = zip(*parts)
@@ -452,18 +473,20 @@ def _draw(weights, fallback):
     return torch.where(empty, fallback, dist.Categorical(probs=weights).sample())
 
 
-def _sample_known_path(logits, age_offsets, lump_sums, signs, n_months, **known):
+def _sample_known_path(logits, age_offsets, lump_sums, signs, recovered, n_months, **known):
     """
     The states around the last payment are drawn first, then earlier months backwards
-    from there, with `signs` also the late fee and months behind so far. Later months are fixed: settled, or
+    from there, with the late fee and months behind so far. Later months are fixed: settled, or
     one state worse each month.
     """
     n, device = len(logits), logits.device
-    log_joint, final, shares, tracked = joint_with_lump_sums(logits, age_offsets, lump_sums, signs, keep_all=True, **known)
+    log_joint, final, shares, tracked = joint_with_lump_sums(logits, age_offsets, lump_sums, signs, recovered, keep_all=True, **known)
     # loans the model cannot explain are taken to have paid an installment while up to date
     impossible = torch.isneginf(log_joint).all(1)
     log_joint[impossible, N_STATES * 1 + 1] = 0.
     cell = dist.Categorical(logits=log_joint).sample()
+    width = log_joint.shape[1] // 2
+    was_behind, cell = cell >= width, cell % width
     loan = torch.arange(n, device=device)
     old, new = cell // N_STATES, cell % N_STATES
     settled = final[loan, old.clamp(max=CHARGED_OFF), new] == 0
@@ -494,14 +517,6 @@ def _sample_known_path(logits, age_offsets, lump_sums, signs, n_months, **known)
         return earlier, rows, following, move
 
     path = torch.empty(n_months + 1, n, dtype=torch.long, device=device)
-    if signs is None:
-        for t in range(n_months, 0, -1):
-            path[t] = fixed_from(t)
-            if (t < month - 1).any():
-                earlier, rows, _, move = earlier_moves(t, path)
-                path[t, earlier] = dist.Categorical(probs=(tracked[rows, t] * move).clamp(min=1e-30)).sample()
-        return path[1:], lump_month, lump_share
-
     paid_fee = known['paid_late_fee']
     # months behind before the last payment, and whether a late fee had been paid by then
     terms = {k: known[k] for k in ('loan_amnt', 'installments', 'int_rate')}
@@ -515,6 +530,8 @@ def _sample_known_path(logits, age_offsets, lump_sums, signs, n_months, **known)
             min=0.01 * known['installments'][i].float())
         by_months[i] = lump_sum_before(tracked, signs, paid_fee, known['interest_paid'], **terms, m=m, i=i, month=at,
                                        case=case[i], lump_sum=lump_share[i] * balance)
+    by_months = by_months * ((torch.arange(MAX_MONTHS_BEHIND + 1, device=device) > 0) == was_behind.unsqueeze(1))
+    recovered_probs = current_log_probs(logits, age_offsets + recovered.unsqueeze(1)).exp()
     behind = _draw(by_months, torch.zeros_like(old))
     no_fee, fee = tracked[0][loan, :, behind, old - 1].unbind(1)
     first = no_fee * tracked[3][loan, old - 1]
@@ -527,14 +544,16 @@ def _sample_known_path(logits, age_offsets, lump_sums, signs, n_months, **known)
         state = fixed_from(t)
         if len(path) > t + 1 and (t < month - 1).any():
             earlier, rows, following, move = earlier_moves(t, path)
-            move, first_fee = move[:, OPEN_STATES].unsqueeze(1), (may_include_fee[rows, :, following] * fees[rows, t + 1])[:, OPEN_STATES].unsqueeze(1)
+            by_months_so_far = move.unsqueeze(1).repeat(1, MAX_MONTHS_BEHIND + 1, 1)
+            by_months_so_far[:, 1:, 1] = recovered_probs[rows, t + 1, following].unsqueeze(1)
+            move, first_fee = by_months_so_far[:, :, OPEN_STATES], (may_include_fee[rows, :, following] * fees[rows, t + 1])[:, OPEN_STATES].unsqueeze(1)
             no_fee, fee = tracked[2][rows, t].unbind(1)
             had = had_fee[earlier].view(-1, 1, 1)
             # only counts of months behind that lead to the next month's
             leads = ((so_far + following.unsqueeze(1) - 1).clamp(max=MAX_MONTHS_BEHIND) == behind[earlier].unsqueeze(1)).view(-1, 1, MAX_MONTHS_BEHIND + 1, 1)
             weights = torch.stack([no_fee * torch.where(had, first_fee, move - first_fee), fee * move * had], 1) * leads
             # where nothing fits, ignore the fee and interest
-            anything = dist.Categorical(probs=((no_fee + fee).sum(1) * move.squeeze(1)).clamp(min=1e-30)).sample()
+            anything = dist.Categorical(probs=((no_fee + fee) * move).sum(1).clamp(min=1e-30)).sample()
             drawn = _draw(weights.flatten(1), anything)
             state[earlier] = drawn % n_open + 1
             behind[earlier] = drawn // n_open % (MAX_MONTHS_BEHIND + 1)
