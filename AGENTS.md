@@ -71,19 +71,29 @@ So learning from fees and interest no longer lowers charge-offs, at least not by
 3. `uv run pytest` (see Commands).
 
 ### Next steps
-1. **Train the ensemble.** The two single sets are done: copy `param_store.pt` and `forecast_params.pt` over, as they aren't in git, or train them again. Each process trains one set, using 4 threads and about 5.5 GB of memory. On a 10-core Mac, two at a time took about an hour and a half to two hours, so run as many at once as cores and memory allow. Keep the machine awake (`caffeinate -i` on a Mac). Saved weights are skipped, so an interrupted run can be restarted.
+1. **Copy the files that aren't in git** from the first machine's project folder: `all_loans.jsonl.gz`, `param_store.pt` and `forecast_params.pt`.
+2. **Overnight, first priority: train the scoring weights again from two other random starts.** The final ones were worse than a short training at last payments and at finding hidden fees on up-to-date loans. Each was trained once, so it may be chance. Finding past arrears is a core aim, so settle this before relying on the new weights.
    ```
    mkdir -p logs
-   for name in scoring forecast; do uv run python -m monteloanco.training $name 2> logs/$name.log & done; wait
-   # the ensemble, two at a time: raise -P to run more
+   for seed in 1 2; do uv run python -c "
+   import torch
+   from monteloanco.data import load_loans, split_by_issue_date
+   from monteloanco.training import save_params, train
+   torch.set_num_threads(4)
+   train(split_by_issue_date(load_loans())[0], 2_000, seed=$seed)
+   save_params('param_store.seed$seed.pt')" 2> logs/seed$seed.log & done; wait
+   ```
+3. **Overnight, alongside if there is room: train the 12 ensemble models.** If step 2 leads to a change in the model, they need training again.
+   ```
+   # two at a time: raise -P to run more
    seq 1 12 | xargs -P 2 -I{} sh -c 'uv run python -m monteloanco.training {} 2> logs/{}.log'
    ```
-   `train` accepts a GPU (`device='cuda:0'`), but the six-outcome likelihood has not been tried on one. Six models instead of 12 would halve the time. That was suggested, not decided, and needs `ENSEMBLE` shortened, as `ensemble_paths` expects every one.
-2. **Find out why longer training was worse** at last payments and at hidden fees on up-to-date loans. Each was trained once, so it may be luck: train the scoring weights with another `seed`, saved under another name, and repeat the table above. Finding past arrears is a core aim, so settle this before relying on the new weights. The table used `predict` on 30,000 matured loans with 15 simulations each, and on 40,000 loans issued in 2018. For hidden fees, set `total_rec_late_fee` to 0, run `past_arrears` with 100 histories, and see how well it picks out the 2018 loans that paid a fee from 4,000 of the same status that didn't.
-3. **Rerun notebooks 03 to 07.** Notebook 04 and the arrears cells of 07 have no outputs yet. The outputs of 05, 06 and the rest of 07, and the numbers in their text, are from the older weights. Running 04 after step 1 would train both single sets again, so skip those two cells and load the files.
-4. **Update this file:** replace every figure marked "older weights", and look again at Known problems.
-5. **Confirm once on unused 2018 loans** (see Fresh loans). Use them only for the finished model.
-6. Open a pull request into `main`.
+   Each process, here and in step 2, uses 4 threads and about 5.5 GB of memory. On a 10-core Mac, two at a time took about an hour and a half, so the ensemble would take 9 to 11 hours there. Run as many at once as cores and memory allow, and keep the machine awake (`caffeinate -i` on a Mac). Ensemble models already saved are skipped, so an interrupted run can be restarted. `train` accepts a GPU (`device='cuda:0'`), but the six-outcome likelihood has not been tried on one.
+4. **Compare the three scoring trainings** (seeds 0, 1 and 2) on the table above. It used `predict` on 30,000 matured loans with 15 simulations each, and on 40,000 loans issued in 2018. For hidden fees, set `total_rec_late_fee` to 0, run `past_arrears` with 100 histories, and see how well it picks out the 2018 loans that paid a fee from 4,000 of the same status that didn't. If all three are worse than the short training, look into why before going on. If they vary, it is chance, so report the spread rather than picking the best on 2018 loans.
+5. **Rerun notebooks 03 to 07.** Notebook 04 and the arrears cells of 07 have no outputs yet. The outputs of 05, 06 and the rest of 07, and the numbers in their text, are from the older weights. Running 04 would train both single sets again, so skip those two cells and load the files.
+6. **Update this file:** replace every figure marked "older weights", and look again at Known problems.
+7. **Confirm once on unused 2018 loans** (see Fresh loans). Use them only for the finished model.
+8. Open a pull request into `main`.
 
 **Later, if still wanted:** the remaining usable application fields (a little more ranking, same structure), late fees on 2018 loans, which are about a quarter too low, and hardship plans, left out for now on purpose.
 
