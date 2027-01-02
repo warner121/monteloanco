@@ -63,6 +63,7 @@ So learning from fees and interest no longer lowers charge-offs, at least not by
 **Tried and dropped, so don't repeat without a new idea:**
 - **Early charge-off** (late loans charged off directly), twice. With a chance that varied by age, the model used it to stop young loans recovering. Narrowed, it added almost nothing once the two clock rules were in.
 - **An eighth state that also changed payoffs.** It became a route to paying off, and marked 59% of paid-off loans as having been behind, against 19%.
+- **Fixing how often late loans catch up** at rates implied by the snapshot (41% recover, 3% stay, 56% get worse), in the older separate models. Charge-offs on matured loans came out slightly lower, further from actual, and finding past arrears got slightly worse. The single model gets close to the right share without it.
 - **12 numbers per loan:** hardly better than 6, which ranks a little better than 3. None changed the totals.
 
 ### Setting up on another machine
